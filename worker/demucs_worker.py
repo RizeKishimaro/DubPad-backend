@@ -119,7 +119,9 @@ def load_separator():
     else:
         devices.append(("cpu", "cpu"))
     if not devices:
-        raise RuntimeError(f"requested Demucs backend '{requested}' is not available in this PyTorch runtime")
+        raise RuntimeError(
+            f"requested Demucs backend '{requested}' is not available in this PyTorch runtime"
+        )
 
     cache_config, signatures = cached_model_files()
 
@@ -135,7 +137,7 @@ def load_separator():
         try:
             load_started = time.perf_counter()
             separator = Separator(
-                model="htdemucs",
+                model="htdemucs_ft",
                 device=device,
                 shifts=1,
                 split=True,
@@ -143,16 +145,23 @@ def load_separator():
                 progress=False,
             )
             model_init_ms = round((time.perf_counter() - load_started) * 1000, 2)
-            probe = torch.zeros((separator.audio_channels, separator.samplerate), dtype=torch.float32)
+            probe = torch.zeros(
+                (separator.audio_channels, separator.samplerate), dtype=torch.float32
+            )
             inference_started = time.perf_counter()
             _, output = separator.separate_tensor(probe, sr=separator.samplerate)
-            inference_test_ms = round((time.perf_counter() - inference_started) * 1000, 2)
+            inference_test_ms = round(
+                (time.perf_counter() - inference_started) * 1000, 2
+            )
             expected = set(separator.model.sources)
             if set(output) != expected or not all(
-                tuple(value.shape) == tuple(probe.shape) and bool(torch.isfinite(value).all())
+                tuple(value.shape) == tuple(probe.shape)
+                and bool(torch.isfinite(value).all())
                 for value in output.values()
             ):
-                raise RuntimeError("HTDemucs hardware validation produced invalid stem output")
+                raise RuntimeError(
+                    "HTDemucs hardware validation produced invalid stem output"
+                )
             gpu_name = None
             memory_bytes = None
             if device == "cuda":
@@ -195,6 +204,7 @@ def load_separator():
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             import gc
+
             gc.collect()
             if requested != "auto":
                 raise RuntimeError(failures[-1]) from error
