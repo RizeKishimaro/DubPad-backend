@@ -10,11 +10,12 @@ use std::{
 /// Initialize the runtime and verify the installation independently.
 pub fn setup(root: &Path) -> Result<()> {
     let runtime = super::runtime::setup(root)?;
-    setup_with_python(root, Path::new(&runtime.python))
+    let madmom_python = super::madmom_runtime::setup(root, Some(Path::new(&runtime.python)))?;
+    setup_with_python(root, Path::new(&runtime.python), &madmom_python)
 }
 
 /// Verify the installation using an existing Python interpreter.
-pub fn setup_with_python(root: &Path, python: &Path) -> Result<()> {
+pub fn setup_with_python(root: &Path, python: &Path, madmom_python: &Path) -> Result<()> {
     println!("\nDubPad installation verification");
 
     // ---------------------------------------------------------
@@ -22,13 +23,10 @@ pub fn setup_with_python(root: &Path, python: &Path) -> Result<()> {
     // ---------------------------------------------------------
 
     let worker: PathBuf = root.join("worker/demucs_worker.py");
-    let beat_model: PathBuf = root.join("models/beat_this.onnx");
-    let mel_model: PathBuf = root.join("models/mel_spectrogram.onnx");
-
+    let beat_worker: PathBuf = root.join("worker/madmom_analysis_worker.py");
     for (label, path) in [
         ("Demucs Worker", &worker),
-        ("Beat This model", &beat_model),
-        ("Mel-spectrogram model", &mel_model),
+        ("madmom-infer Worker", &beat_worker),
     ] {
         if !path.is_file() {
             bail!("Missing {}: {}", label, path.display());
@@ -56,6 +54,7 @@ pub fn setup_with_python(root: &Path, python: &Path) -> Result<()> {
     }
 
     println!("[OK] Python interpreter: {}", python.display());
+    println!("[OK] madmom-infer interpreter: {}", madmom_python.display());
 
     // ---------------------------------------------------------
     // 3. Start the actual Demucs worker.

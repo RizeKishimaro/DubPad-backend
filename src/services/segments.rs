@@ -14,13 +14,30 @@ pub struct SegmentRange {
     pub end_sample: u64,
 }
 
+/// Hard upper bound for every generated audio segment. Boundaries are
+/// represented as source frame indices, so this never accumulates timestamp
+/// rounding error.
+pub const MAX_SEGMENT_SECONDS: u64 = 5;
+
+pub fn max_segment_frames(sample_rate: u32) -> Result<u64, String> {
+    if sample_rate == 0 {
+        return Err("sample rate must be greater than zero".into());
+    }
+    u64::from(sample_rate)
+        .checked_mul(MAX_SEGMENT_SECONDS)
+        .ok_or_else(|| "maximum segment frame count overflow".into())
+}
+
 pub fn segment_id(job_id: Uuid, index: usize) -> String {
     format!("{}-segment-{index:06}", job_id.simple())
 }
 
 /// Use actual detected downbeat frame positions. Zero and the exact final
 /// frame are structural endpoints, not inferred musical markers.
-pub fn ranges_from_beat_grid(grid: &Value, frames: u64) -> Vec<SegmentRange> {
+pub fn ranges_from_beat_grid(grid: &Value, frames: u64, max_frames: u64) -> Vec<SegmentRange> {
+    if frames == 0 || max_frames == 0 {
+        return Vec::new();
+    }
     let mut boundaries = vec![0, frames];
     if let Some(downbeats) = grid
         .pointer("/analysis/downbeats")
@@ -35,7 +52,7 @@ pub fn ranges_from_beat_grid(grid: &Value, frames: u64) -> Vec<SegmentRange> {
     }
     boundaries.sort_unstable();
     boundaries.dedup();
-    boundaries
+    let musical_ranges = boundaries
         .windows(2)
         .filter_map(|pair| {
             (pair[0] < pair[1]).then_some(SegmentRange {
@@ -43,7 +60,24 @@ pub fn ranges_from_beat_grid(grid: &Value, frames: u64) -> Vec<SegmentRange> {
                 end_sample: pair[1],
             })
         })
-        .collect()
+        .collect::<Vec<_>>();
+
+    // Keep detected downbeats as boundaries, then subdivide any longer
+    // musical interval. A low tempo or a sparse/irregular grid can therefore
+    // never create a segment beyond the hard duration cap.
+    let mut bounded = Vec::new();
+    for range in musical_ranges {
+        let mut start = range.start_sample;
+        while start < range.end_sample {
+            let end = start.saturating_add(max_frames).min(range.end_sample);
+            bounded.push(SegmentRange {
+                start_sample: start,
+                end_sample: end,
+            });
+            start = end;
+        }
+    }
+    bounded
 }
 
 /// Write a frame-aligned PCM/float WAV range without decoding or re-encoding
@@ -57,6 +91,9 @@ pub async fn write_wav_segment(
 ) -> Result<(u64, String), String> {
     if range.start_sample >= range.end_sample {
         return Err("segment range is empty".into());
+    }
+    if range.end_sample - range.start_sample > max_segment_frames(expected_rate)? {
+        return Err("segment exceeds the 5-second duration limit".into());
     }
     let mut input = fs::File::open(source)
         .await
@@ -285,7 +322,7 @@ mod tests {
     fn uses_detected_frame_downbeats_and_exact_final_frame() {
         let grid = json!({"analysis":{"downbeats":[{"samplePosition":100},{"samplePosition":200},{"samplePosition":900}]}});
         assert_eq!(
-            ranges_from_beat_grid(&grid, 250),
+            ranges_from_beat_grid(&grid, 250, 100),
             vec![
                 SegmentRange {
                     start_sample: 0,
@@ -302,11 +339,69 @@ mod tests {
             ]
         );
         assert_eq!(
-            ranges_from_beat_grid(&json!({"analysis":{"downbeats":[]}}), 25),
+            ranges_from_beat_grid(&json!({"analysis":{"downbeats":[]}}), 25, 100),
             vec![SegmentRange {
                 start_sample: 0,
                 end_sample: 25
             }]
+        );
+    }
+
+    #[test]
+    fn caps_segments_at_five_seconds_using_integer_frames_and_preserves_tail() {
+        for sample_rate in [22_050, 44_100, 48_000] {
+            let max_frames = max_segment_frames(sample_rate).unwrap();
+            let frames = max_frames * 2 + 17;
+            let ranges =
+                ranges_from_beat_grid(&json!({"analysis":{"downbeats":[]}}), frames, max_frames);
+            assert_eq!(
+                ranges
+                    .iter()
+                    .map(|range| range.end_sample - range.start_sample)
+                    .collect::<Vec<_>>(),
+                vec![max_frames, max_frames, 17],
+                "incorrect frame partition at {sample_rate} Hz"
+            );
+            assert_eq!(ranges.first().unwrap().start_sample, 0);
+            assert_eq!(ranges.last().unwrap().end_sample, frames);
+            for pair in ranges.windows(2) {
+                assert_eq!(pair[0].end_sample, pair[1].start_sample);
+            }
+            for range in &ranges {
+                let count = range.end_sample - range.start_sample;
+                assert!(count <= max_frames);
+                assert!(count as f64 / f64::from(sample_rate) <= 5.0);
+            }
+        }
+    }
+
+    #[test]
+    fn long_downbeat_intervals_are_subdivided_without_moving_beat_samples() {
+        let sample_rate = 48_000;
+        let max_frames = max_segment_frames(sample_rate).unwrap();
+        let frames = max_frames * 2 + 123;
+        let downbeat = max_frames + 19;
+        let grid = json!({"analysis":{"downbeats":[{"timeSeconds":downbeat as f64 / sample_rate as f64,"samplePosition":downbeat}]}});
+        let ranges = ranges_from_beat_grid(&grid, frames, max_frames);
+
+        assert_eq!(
+            ranges
+                .iter()
+                .map(|range| range.end_sample - range.start_sample)
+                .collect::<Vec<_>>(),
+            vec![max_frames, 19, max_frames, 104]
+        );
+        let (segment_index, segment) = ranges
+            .iter()
+            .enumerate()
+            .find(|(_, range)| range.start_sample <= downbeat && downbeat < range.end_sample)
+            .unwrap();
+        let local_frame = downbeat - segment.start_sample;
+        assert_eq!(segment.start_sample + local_frame, downbeat);
+        assert_eq!(segment_index, 2);
+        assert_eq!(
+            downbeat,
+            (downbeat as f64 / sample_rate as f64 * sample_rate as f64).round() as u64
         );
     }
 
@@ -349,6 +444,108 @@ mod tests {
                 .collect::<Vec<_>>(),
             (4_i16..14).collect::<Vec<_>>()
         );
+        fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn downbeat_segments_reconstruct_all_stems_without_sample_changes() {
+        let dir = std::env::temp_dir().join(format!("dubpad-downbeat-rebuild-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).await.unwrap();
+        let stems = ["drums", "bass", "other", "vocals"];
+        let frames = 257_u64;
+        let grid = json!({"analysis":{"downbeats":[
+            {"samplePosition":192}, {"samplePosition":64},
+            {"samplePosition":128}, {"samplePosition":128}
+        ]}});
+        let ranges = ranges_from_beat_grid(&grid, frames, 100);
+        assert_eq!(
+            ranges,
+            vec![
+                SegmentRange {
+                    start_sample: 0,
+                    end_sample: 64
+                },
+                SegmentRange {
+                    start_sample: 64,
+                    end_sample: 128
+                },
+                SegmentRange {
+                    start_sample: 128,
+                    end_sample: 192
+                },
+                SegmentRange {
+                    start_sample: 192,
+                    end_sample: 257
+                },
+            ]
+        );
+
+        let spec = WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        };
+        let mut originals: std::collections::HashMap<&str, Vec<i16>> =
+            std::collections::HashMap::new();
+        let mut reconstructed: std::collections::HashMap<&str, Vec<i16>> = stems
+            .iter()
+            .map(|stem| (*stem, Vec::with_capacity(frames as usize * 2)))
+            .collect();
+        for (stem_index, stem) in stems.iter().enumerate() {
+            let source = dir.join(format!("{stem}.wav"));
+            let mut writer = WavWriter::create(&source, spec).unwrap();
+            let mut samples = Vec::with_capacity(frames as usize * 2);
+            for frame in 0..frames as i16 {
+                let left = stem_index as i16 * 5_000 + frame * 7;
+                let right = -left;
+                writer.write_sample(left).unwrap();
+                writer.write_sample(right).unwrap();
+                samples.extend([left, right]);
+            }
+            writer.finalize().unwrap();
+            originals.insert(stem, samples);
+        }
+
+        for (index, range) in ranges.iter().copied().enumerate() {
+            for stem in stems {
+                let source = dir.join(format!("{stem}.wav"));
+                let target = dir.join(format!("segment-{index}-{stem}.wav"));
+                write_wav_segment(&source, &target, range, 48_000, 2)
+                    .await
+                    .unwrap();
+
+                let mut reader = hound::WavReader::open(target).unwrap();
+                assert_eq!(
+                    reader.duration(),
+                    (range.end_sample - range.start_sample) as u32
+                );
+                let samples = reader
+                    .samples::<i16>()
+                    .map(Result::unwrap)
+                    .collect::<Vec<_>>();
+                reconstructed.get_mut(stem).unwrap().extend(samples);
+            }
+        }
+
+        for stem in stems {
+            let source = dir.join(format!("{stem}.wav"));
+            let mut reader = hound::WavReader::open(source).unwrap();
+            let original = reader
+                .samples::<i16>()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                originals[stem], original,
+                "{stem} test fixture is malformed"
+            );
+            assert_eq!(
+                reconstructed[stem], original,
+                "{stem} changed across boundaries"
+            );
+            assert_eq!(reconstructed[stem].len(), frames as usize * 2);
+        }
+
         fs::remove_dir_all(dir).await.unwrap();
     }
 }

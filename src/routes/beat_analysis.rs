@@ -1,7 +1,9 @@
 use std::{
-    io::{Read, Seek},
+    io::{BufRead, BufReader, Write},
     path::PathBuf,
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{Mutex, OnceLock},
+    thread,
     time::Instant,
 };
 
@@ -10,10 +12,9 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
 };
-use beat_this::{BeatStream, BeatThis, Model, RtenRuntime, Runtime};
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc::UnboundedSender};
 use uuid::Uuid;
 
 use crate::{
@@ -24,18 +25,24 @@ use crate::{
 };
 
 static BEAT_ANALYSIS_LIMIT: Semaphore = Semaphore::const_new(1);
-type BeatModel = <RtenRuntime as Runtime>::Model;
 #[derive(serde::Deserialize)]
 pub struct BeatAnalysisQuery {
     input_stem: Option<String>,
 }
 
-struct CachedBeatDetector {
-    mel_path: PathBuf,
-    beat_path: PathBuf,
-    detector: BeatThis<BeatModel>,
+struct MadmomWorker {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    startup_metadata: Value,
 }
-static BEAT_DETECTOR: OnceLock<Mutex<Option<CachedBeatDetector>>> = OnceLock::new();
+impl Drop for MadmomWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+static MADMOM_WORKER: OnceLock<Mutex<Option<MadmomWorker>>> = OnceLock::new();
 
 #[utoipa::path(
     post,
@@ -172,7 +179,7 @@ pub async fn create_beat_analysis(
         .map_err(|_| AppError::NotFound)?;
     // Project cleanup is coordinated by project ID, not the separation job ID.
     // Hold this lease for the entire asynchronous analysis so expired-project
-    // cleanup cannot remove the selected audio file while Beat This is reading it.
+    // cleanup cannot remove the selected audio file while the detector reads it.
     let audio_lease = storage::acquire_audio_stream(job.project_id).ok_or(AppError::NotFound)?;
 
     let analysis = sqlx::query_as::<_, BeatAnalysisJob>(
@@ -183,7 +190,7 @@ pub async fn create_beat_analysis(
     .bind(sample_rate)
     .bind(channels)
     .bind(frame_count)
-    .bind(&state.config.beat_this_model_version)
+    .bind("madmom-infer/0.2.0")
     .fetch_one(&state.db)
     .await?;
 
@@ -196,9 +203,8 @@ pub async fn create_beat_analysis(
         .and_then(|value| u8::try_from(value).ok())
         .filter(|value| (2..=12).contains(value))
         .unwrap_or(4);
-    let mel_model = state.config.beat_this_mel_model.clone();
-    let beat_model = state.config.beat_this_model.clone();
-    let model_version = state.config.beat_this_model_version.clone();
+    let python = state.config.madmom_python.clone();
+    let worker_script = state.config.madmom_worker_script.clone();
     let channels = channels as u16;
     tokio::spawn(async move {
         execute_analysis(
@@ -212,9 +218,8 @@ pub async fn create_beat_analysis(
             project_id,
             input_stem,
             beats_per_bar,
-            mel_model,
-            beat_model,
-            model_version,
+            python,
+            worker_script,
             audio_lease,
         )
         .await;
@@ -311,9 +316,8 @@ async fn execute_analysis(
     project_id: Uuid,
     input_stem: String,
     beats_per_bar: u8,
-    mel_model: PathBuf,
-    beat_model: PathBuf,
-    model_version: Option<String>,
+    python: PathBuf,
+    worker_script: PathBuf,
     audio_lease: storage::AudioFileLease,
 ) {
     let _audio_lease = audio_lease;
@@ -351,16 +355,16 @@ async fn execute_analysis(
             channels,
             frame_count,
             &analysis_input_stem,
-            &mel_model,
-            &beat_model,
-            model_version,
+            &python,
+            &worker_script,
+            None,
         )
     })
     .await;
 
     match work {
         Ok(Ok((result, decode_and_inference_ms))) => {
-            tracing::info!(%analysis_id, input_stem = %input_stem, analysis_ms = decode_and_inference_ms, total_ms = inference_started.elapsed().as_millis(), stage_ms = %result["analysis_metadata"]["stages_ms"], "beat analysis complete");
+            tracing::info!(%analysis_id, input_stem = %input_stem, analysis_ms = decode_and_inference_ms, total_ms = inference_started.elapsed().as_millis(), stages = %result["analysis_metadata"]["worker"], "beat analysis complete");
             match crate::services::job_manager::build_beat_grid(
                 job_id,
                 project_id,
@@ -399,133 +403,294 @@ pub(crate) fn analyze_wav(
     channels: u16,
     frame_count: u64,
     input_stem: &str,
-    mel_model: &std::path::Path,
-    beat_model: &std::path::Path,
-    model_version: Option<String>,
+    python: &std::path::Path,
+    worker_script: &std::path::Path,
+    progress: Option<UnboundedSender<String>>,
 ) -> Result<(Value, u128), String> {
-    if !mel_model.is_file() || !beat_model.is_file() {
-        return Err(format!(
-            "Beat This! model files are unavailable (mel: {}, beat: {})",
-            mel_model.display(),
-            beat_model.display()
-        ));
-    }
     let started = Instant::now();
     let validation_started = Instant::now();
     validate_wav_metadata(path, sample_rate, channels, frame_count)?;
     let validation_ms = validation_started.elapsed().as_millis();
-    let detector_lock = BEAT_DETECTOR.get_or_init(|| Mutex::new(None));
-    let cache_lock_started = Instant::now();
-    let mut cached = detector_lock
-        .lock()
-        .map_err(|_| "Beat This! model cache lock was poisoned".to_string())?;
-    let cache_lock_wait_ms = cache_lock_started.elapsed().as_millis();
-    let load_started = Instant::now();
-    let cache_matches = cached
-        .as_ref()
-        .is_some_and(|entry| entry.mel_path == mel_model && entry.beat_path == beat_model);
-    if !cache_matches {
-        let detector = BeatThis::new(&RtenRuntime, mel_model, beat_model)
-            .map_err(|error| format!("Beat This! model load failed: {error:#}"))?;
-        *cached = Some(CachedBeatDetector {
-            mel_path: mel_model.to_owned(),
-            beat_path: beat_model.to_owned(),
-            detector,
-        });
-    }
-    let model_load_ms = if cache_matches {
-        0
-    } else {
-        load_started.elapsed().as_millis()
-    };
-    let detector = &mut cached.as_mut().expect("detector initialized").detector;
-    let mut stream = detector
-        .stream(sample_rate)
-        .map_err(|error| format!("Beat This! stream initialization failed: {error:#}"))?;
-    let mut wav = hound::WavReader::open(path)
-        .map_err(|error| format!("drums WAV decode failed: {error}"))?;
-    let spec = wav.spec();
-    let normalization = if spec.sample_format == hound::SampleFormat::Int {
-        (2_f64).powi(i32::from(spec.bits_per_sample) - 1)
-    } else {
-        1.0
-    };
-    let input_started = Instant::now();
-    let (decoded_frames, decode_downmix_ms, push_ms) = match spec.sample_format {
-        hound::SampleFormat::Float => {
-            push_wav_mono::<_, f32, _>(&mut wav, &mut stream, channels, normalization)?
-        }
-        hound::SampleFormat::Int => {
-            push_wav_mono::<_, i32, _>(&mut wav, &mut stream, channels, normalization)?
-        }
-    };
-    if decoded_frames != frame_count {
+    if !python.is_file() {
         return Err(format!(
-            "decoded drums frame count {decoded_frames} differs from separation metadata {frame_count}"
+            "madmom-infer Python interpreter is missing: {}",
+            python.display()
         ));
     }
-    let timed = stream
-        .finish_timed()
-        .map_err(|error| format!("Beat This! inference failed: {error:#}"))?;
+    if !worker_script.is_file() {
+        return Err(format!(
+            "madmom-infer worker is missing: {}",
+            worker_script.display()
+        ));
+    }
+    let lock_started = Instant::now();
+    let lock = MADMOM_WORKER.get_or_init(|| Mutex::new(None));
+    let mut worker = lock
+        .lock()
+        .map_err(|_| "madmom-infer worker lock was poisoned".to_string())?;
+    let worker_lock_wait_ms = lock_started.elapsed().as_millis();
+    if worker
+        .as_mut()
+        .is_some_and(|worker| worker.child.try_wait().ok().flatten().is_some())
+    {
+        *worker = None;
+    }
+    if worker.is_none() {
+        *worker = Some(start_madmom_worker(python, worker_script)?);
+    }
+    let worker_request = json!({
+        "type":"analyze",
+        "path":path,
+        "input_stem":input_stem,
+        "sample_rate":sample_rate,
+        "channels":channels,
+        "frame_count":frame_count
+    });
+    let startup_metadata = worker
+        .as_ref()
+        .expect("worker initialized")
+        .startup_metadata
+        .clone();
+    let mut worker_result = match worker
+        .as_mut()
+        .expect("worker initialized")
+        .analyze(&worker_request, progress.as_ref())
+    {
+        Ok(value) => value,
+        Err(error) => {
+            *worker = None;
+            return Err(error);
+        }
+    };
+    if let Some(metadata) = worker_result
+        .get_mut("analysis_metadata")
+        .and_then(Value::as_object_mut)
+    {
+        metadata.insert(
+            "rust_worker_lock_wait_ms".into(),
+            json!(worker_lock_wait_ms),
+        );
+        metadata.insert("worker_startup".into(), startup_metadata);
+    }
+    let beats = worker_result
+        .get("beats")
+        .and_then(Value::as_array)
+        .ok_or("madmom-infer result has no beats array")?;
+    let downbeats = worker_result
+        .get("downbeats")
+        .and_then(Value::as_array)
+        .ok_or("madmom-infer result has no downbeats array")?;
+    for event in beats.iter().chain(downbeats) {
+        let time = event
+            .get("time_seconds")
+            .and_then(Value::as_f64)
+            .ok_or("madmom-infer event has no numeric timestamp")?;
+        let sample = timestamp_to_sample(time, sample_rate)?;
+        if sample > frame_count {
+            return Err(format!(
+                "madmom-infer timestamp {time:.6}s exceeds source duration"
+            ));
+        }
+    }
     let elapsed_ms = started.elapsed().as_millis();
-    let inference_ms = timed.timing.predict.as_millis();
-    let output_decode_ms = timed.timing.decode.as_millis();
-    let mel_ms = timed.timing.mel.as_millis();
-    let analysis = timed.analysis;
-    let beats: Vec<f64> = analysis.beats.iter().map(|time| f64::from(*time)).collect();
-    let downbeats: Vec<f64> = analysis
-        .downbeats
-        .iter()
-        .map(|time| f64::from(*time))
-        .collect();
-    let bpm = median_bpm(&beats);
-    let beat_numbers = count_beats_from_downbeats(&beats, &downbeats);
-    let beat_events = beats
-        .iter()
-        .enumerate()
-        .map(|(index, time)| {
-            Ok(json!({
-                "time_seconds": time,
-                "sample_position": timestamp_to_sample(*time, sample_rate)?,
-                "beat_number_in_bar": beat_numbers[index]
-            }))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    let downbeat_events = downbeats.iter().map(|time| {
-        Ok(json!({"time_seconds": time, "sample_position": timestamp_to_sample(*time, sample_rate)?}))
-    }).collect::<Result<Vec<_>, String>>()?;
+    let stages = worker_result
+        .get("analysis_metadata")
+        .cloned()
+        .unwrap_or(Value::Null);
     Ok((
         json!({
-            "bpm": bpm,
-            "beats": beat_events,
-            "downbeats": downbeat_events,
+            "bpm": worker_result.get("bpm").cloned().unwrap_or(Value::Null),
+            "beats": beats,
+            "downbeats": downbeats,
             "input_stem": input_stem,
-        "sample_rate": sample_rate,
-        "channels": channels,
+            "sample_rate": sample_rate,
+            "channels": channels,
             "source_frame_count": frame_count,
-            "detection_engine": "beat-this-rs",
-            "engine_version": "1.1.0",
-            "model_version": model_version,
+            "detection_engine": "madmom-infer",
+            "engine_version": worker_result.get("engine_version").cloned().unwrap_or(Value::Null),
+            "model_version": worker_result.get("model_version").cloned().unwrap_or(Value::Null),
             "analysis_metadata": {
                 "detector_output_time_unit": "seconds",
-            "sample_position_policy": "round(timestamp_seconds * original_sample_rate)",
-            "detector_internal_sample_rate": 22050,
-            "elapsed_ms": elapsed_ms,
-            "stages_ms": {
-                "wav_validation": validation_ms,
-                "model_cache_lock_wait": cache_lock_wait_ms,
-                "model_load": model_load_ms,
-                "wav_decode_and_downmix": decode_downmix_ms,
-                "stream_push_including_mel": push_ms,
-                "mel_total_including_stream_push": mel_ms,
-                "beat_model_inference": inference_ms,
-                "peak_decode": output_decode_ms,
-                "input_to_analysis_complete": input_started.elapsed().as_millis()
-            }
+                "sample_position_policy": "round(timestamp_seconds * original_sample_rate)",
+                "source_sample_rate": sample_rate,
+                "source_frame_count": frame_count,
+                "wav_validation_ms": validation_ms,
+                "request_wall_ms": elapsed_ms,
+                "worker": stages
             }
         }),
         elapsed_ms,
     ))
+}
+
+impl MadmomWorker {
+    fn analyze(
+        &mut self,
+        request: &Value,
+        progress: Option<&UnboundedSender<String>>,
+    ) -> Result<Value, String> {
+        let request_started = Instant::now();
+        let request_json = serde_json::to_vec(request)
+            .map_err(|error| format!("could not encode madmom-infer request: {error}"))?;
+        let request_bytes = request_json.len() + 1;
+        self.stdin
+            .write_all(&request_json)
+            .and_then(|_| self.stdin.write_all(b"\n"))
+            .and_then(|_| self.stdin.flush())
+            .map_err(|error| format!("could not send madmom-infer request: {error}"))?;
+        let request_write_ms = request_started.elapsed().as_millis();
+        let mut response_wait_ms = 0u128;
+        let mut response_parse_ms = 0u128;
+        let mut response_bytes = 0usize;
+
+        loop {
+            let mut line = String::new();
+            let read_started = Instant::now();
+            let read = self
+                .stdout
+                .read_line(&mut line)
+                .map_err(|error| format!("could not read madmom-infer response: {error}"))?;
+            response_wait_ms += read_started.elapsed().as_millis();
+            if read == 0 {
+                return Err("madmom-infer worker closed its output unexpectedly".into());
+            }
+            let parse_started = Instant::now();
+            let mut response: Value = serde_json::from_str(&line)
+                .map_err(|error| format!("madmom-infer worker returned invalid JSON: {error}"))?;
+            response_parse_ms += parse_started.elapsed().as_millis();
+            response_bytes += line.len();
+            match response.get("type").and_then(Value::as_str) {
+                Some("progress") => {
+                    if let Some(stage) = response.get("stage").and_then(Value::as_str) {
+                        if let Some(progress) = progress {
+                            let _ = progress.send(stage.to_owned());
+                        }
+                        tracing::info!(
+                            stage,
+                            elapsed_ms = request_started.elapsed().as_millis(),
+                            "madmom-infer worker stage"
+                        );
+                    }
+                }
+                Some("result") => {
+                    let result = response
+                        .get_mut("result")
+                        .and_then(Value::as_object_mut)
+                        .ok_or_else(|| "madmom-infer worker omitted result data".to_string())?;
+                    if let Some(metadata) = result
+                        .get_mut("analysis_metadata")
+                        .and_then(Value::as_object_mut)
+                    {
+                        metadata
+                            .insert("rust_ipc_request_write_ms".into(), json!(request_write_ms));
+                        metadata.insert(
+                            "rust_worker_response_wait_ms".into(),
+                            json!(response_wait_ms),
+                        );
+                        metadata.insert(
+                            "rust_ipc_response_parse_ms".into(),
+                            json!(response_parse_ms),
+                        );
+                        metadata.insert("rust_ipc_request_bytes".into(), json!(request_bytes));
+                        metadata.insert("rust_ipc_response_bytes".into(), json!(response_bytes));
+                        let worker_stage_ms: u128 = [
+                            "wav_decode_ms",
+                            "mono_conversion_ms",
+                            "resample_to_model_rate_ms",
+                            "rnn_feature_and_model_ms",
+                            "dbn_decode_ms",
+                            "event_mapping_ms",
+                            "result_json_encode_ms",
+                        ]
+                        .iter()
+                        .filter_map(|key| metadata.get(*key).and_then(Value::as_u64))
+                        .map(u128::from)
+                        .sum();
+                        metadata.insert(
+                            "rust_worker_unaccounted_ms".into(),
+                            json!(response_wait_ms.saturating_sub(worker_stage_ms)),
+                        );
+                    }
+                    return Ok(Value::Object(std::mem::take(result)));
+                }
+                Some("error") => {
+                    return Err(response
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("madmom-infer failed without an error message")
+                        .to_owned());
+                }
+                other => return Err(format!("unexpected madmom-infer response type: {other:?}")),
+            }
+        }
+    }
+}
+
+fn start_madmom_worker(
+    python: &std::path::Path,
+    script: &std::path::Path,
+) -> Result<MadmomWorker, String> {
+    let mut child = Command::new(python)
+        .arg(script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("could not start madmom-infer worker: {error}"))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or("madmom-infer worker stdin unavailable")?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("madmom-infer worker stdout unavailable")?;
+    if let Some(stderr) = child.stderr.take() {
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                tracing::warn!(target: "madmom_infer_worker", message = %line, "madmom-infer worker stderr");
+            }
+        });
+    }
+    let mut worker = MadmomWorker {
+        child,
+        stdin,
+        stdout: BufReader::new(stdout),
+        startup_metadata: Value::Null,
+    };
+    let mut line = String::new();
+    worker
+        .stdout
+        .read_line(&mut line)
+        .map_err(|error| format!("could not read madmom-infer worker readiness: {error}"))?;
+    let ready: Value = serde_json::from_str(&line)
+        .map_err(|error| format!("madmom-infer worker failed during startup: {line}: {error}"))?;
+    if ready.get("type").and_then(Value::as_str) != Some("ready") {
+        return Err(ready
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("madmom-infer worker did not report ready")
+            .to_owned());
+    }
+    let version = ready
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    if version != "0.2.0" {
+        return Err(format!(
+            "madmom-infer worker version {version} is incompatible; expected 0.2.0"
+        ));
+    }
+    worker.startup_metadata = ready.clone();
+    tracing::info!(
+        startup_ms = ready.get("startup_ms").and_then(|value| value.as_u64()).unwrap_or_default(),
+        python_import_ms = ready.get("python_import_ms").and_then(|value| value.as_u64()).unwrap_or_default(),
+        activation_processor_init_ms = ready.get("activation_processor_init_ms").and_then(|value| value.as_u64()).unwrap_or_default(),
+        decoder_init_ms = ready.get("decoder_init_ms").and_then(|value| value.as_u64()).unwrap_or_default(),
+        meter_candidates = %ready.get("meter_candidates_beats_per_bar").map(ToString::to_string).unwrap_or_default(),
+        "madmom-infer persistent worker ready"
+    );
+    Ok(worker)
 }
 
 fn timestamp_to_sample(time_seconds: f64, sample_rate: u32) -> Result<u64, String> {
@@ -575,119 +740,9 @@ pub(crate) fn read_wav_metadata(path: &std::path::Path) -> Result<(u32, u16, u64
     Ok((spec.sample_rate, spec.channels, actual_frames))
 }
 
-fn normalize_mono_frame(channel_sum: f64, channels: u16, normalization: f64) -> f32 {
-    (channel_sum / normalization / f64::from(channels)).clamp(-1.0, 1.0) as f32
-}
-
-fn push_wav_mono<R, T, M>(
-    reader: &mut hound::WavReader<R>,
-    stream: &mut BeatStream<'_, M>,
-    channels: u16,
-    normalization: f64,
-) -> Result<(u64, u128, u128), String>
-where
-    R: Read + Seek,
-    T: hound::Sample + Into<f64>,
-    M: Model,
-{
-    const CHUNK_FRAMES: usize = 16_384;
-    let mut mono = Vec::with_capacity(CHUNK_FRAMES);
-    let mut channel_sum = 0.0_f64;
-    let mut channel_index = 0_u16;
-    let mut source_frames = 0_u64;
-    let started = Instant::now();
-    let mut push_ms = 0_u128;
-    for sample in reader.samples::<T>() {
-        let sample = sample.map_err(|error| format!("drums WAV sample decode failed: {error}"))?;
-        channel_sum += sample.into();
-        channel_index += 1;
-        if channel_index == channels {
-            mono.push(normalize_mono_frame(channel_sum, channels, normalization));
-            source_frames += 1;
-            channel_sum = 0.0;
-            channel_index = 0;
-            if mono.len() == CHUNK_FRAMES {
-                let push_started = Instant::now();
-                stream
-                    .push(&mono)
-                    .map_err(|error| format!("Beat This! audio stream failed: {error:#}"))?;
-                push_ms += push_started.elapsed().as_millis();
-                mono.clear();
-            }
-        }
-    }
-    if channel_index != 0 {
-        return Err("drums WAV ends in an incomplete audio frame".into());
-    }
-    if !mono.is_empty() {
-        let push_started = Instant::now();
-        stream
-            .push(&mono)
-            .map_err(|error| format!("Beat This! audio stream failed: {error:#}"))?;
-        push_ms += push_started.elapsed().as_millis();
-    }
-    if source_frames == 0 {
-        return Err("drums WAV contains no audio frames".into());
-    }
-    let elapsed = started.elapsed().as_millis();
-    Ok((source_frames, elapsed.saturating_sub(push_ms), push_ms))
-}
-
-fn median_bpm(beats: &[f64]) -> Option<f64> {
-    if beats.len() < 2 {
-        return None;
-    }
-    let mut intervals: Vec<f64> = beats
-        .windows(2)
-        .map(|window| window[1] - window[0])
-        .filter(|interval| interval.is_finite() && *interval > 0.0)
-        .collect();
-    if intervals.is_empty() {
-        return None;
-    }
-    intervals.sort_by(f64::total_cmp);
-    let middle = intervals.len() / 2;
-    let interval = if intervals.len() % 2 == 0 {
-        (intervals[middle - 1] + intervals[middle]) * 0.5
-    } else {
-        intervals[middle]
-    };
-    Some(60.0 / interval)
-}
-
-fn count_beats_from_downbeats(beats: &[f64], downbeats: &[f64]) -> Vec<Option<u32>> {
-    let reset_indices: Vec<usize> = downbeats
-        .iter()
-        .filter_map(|downbeat| {
-            beats
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| {
-                    (**a - *downbeat).abs().total_cmp(&(**b - *downbeat).abs())
-                })
-                .filter(|(_, beat)| (**beat - *downbeat).abs() <= 0.05)
-                .map(|(index, _)| index)
-        })
-        .collect();
-    let mut result = vec![None; beats.len()];
-    let mut count: Option<u32> = None;
-    for index in 0..beats.len() {
-        if reset_indices.contains(&index) {
-            count = Some(1);
-        } else if let Some(previous) = count {
-            count = Some(previous.saturating_add(1));
-        }
-        result[index] = count;
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        count_beats_from_downbeats, median_bpm, normalize_mono_frame, parse_input_stem,
-        timestamp_to_sample, validate_wav_metadata,
-    };
+    use super::{parse_input_stem, timestamp_to_sample, validate_wav_metadata};
     use uuid::Uuid;
 
     #[test]
@@ -706,24 +761,6 @@ mod tests {
         assert_eq!(
             timestamp_to_sample(f64::NAN, 48_000),
             Err("detector returned an invalid timestamp".into())
-        );
-    }
-
-    #[test]
-    fn bpm_uses_median_detected_beat_interval() {
-        let bpm = median_bpm(&[0.0, 0.5, 1.0, 1.6, 2.0]).unwrap();
-        assert!((bpm - 120.0).abs() < 1.0);
-    }
-
-    #[test]
-    fn beat_numbers_reset_at_detected_downbeats_without_assuming_meter() {
-        assert_eq!(
-            count_beats_from_downbeats(&[0.1, 0.6, 1.1, 1.6, 2.1, 2.6], &[0.1, 1.6]),
-            vec![Some(1), Some(2), Some(3), Some(1), Some(2), Some(3)],
-        );
-        assert_eq!(
-            count_beats_from_downbeats(&[0.1, 0.6], &[]),
-            vec![None, None]
         );
     }
 
@@ -749,19 +786,11 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    /// Opt-in full-model benchmark; set MADMOM_BENCH_WAV to a fixed local fixture.
     #[test]
-    fn stereo_channels_are_downmixed_without_changing_frame_count() {
-        assert_eq!(normalize_mono_frame(0.25 + 0.75, 2, 1.0), 0.5);
-        assert_eq!(normalize_mono_frame(-0.5 + 0.5, 2, 1.0), 0.0);
-        assert_eq!(normalize_mono_frame(2.0 + 2.0, 2, 1.0), 1.0);
-        assert_eq!(normalize_mono_frame(16_384.0 + 16_384.0, 2, 32_768.0), 0.5);
-    }
-
-    /// Opt-in full-model benchmark; set BEAT_BENCH_WAV to a fixed local fixture.
-    #[test]
-    #[ignore = "runs full Beat This model inference on a local audio fixture"]
-    fn benchmark_beat_this_fixture() {
-        let path = std::path::PathBuf::from(std::env::var("BEAT_BENCH_WAV").unwrap());
+    #[ignore = "downloads madmom weights on first use and runs full inference on a local audio fixture"]
+    fn benchmark_madmom_infer_fixture() {
+        let path = std::path::PathBuf::from(std::env::var("MADMOM_BENCH_WAV").unwrap());
         let reader = hound::WavReader::open(&path).unwrap();
         let spec = reader.spec();
         let frames = u64::from(reader.duration());
@@ -772,14 +801,20 @@ mod tests {
             spec.channels,
             frames,
             "benchmark",
-            &std::path::PathBuf::from(std::env::var("BEAT_THIS_MEL_MODEL").unwrap()),
-            &std::path::PathBuf::from(std::env::var("BEAT_THIS_MODEL").unwrap()),
-            Some("1.1.0".into()),
+            &std::path::PathBuf::from(std::env::var("MADMOM_PYTHON").unwrap()),
+            &std::path::PathBuf::from("worker/madmom_analysis_worker.py"),
+            None,
         )
         .unwrap();
+        if let Ok(output) = std::env::var("MADMOM_DIAGNOSTIC_JSON") {
+            std::fs::write(output, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+        }
+        if let Ok(path) = std::env::var("BEAT_DIAGNOSTIC_JSON") {
+            std::fs::write(path, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+        }
         println!(
-            "elapsed_ms={elapsed_ms} stages_ms={} beat_count={} downbeat_count={}",
-            result["analysis_metadata"]["stages_ms"],
+            "elapsed_ms={elapsed_ms} timing={} beat_count={} downbeat_count={}",
+            result["analysis_metadata"]["worker"],
             result["beats"].as_array().map_or(0, Vec::len),
             result["downbeats"].as_array().map_or(0, Vec::len),
         );

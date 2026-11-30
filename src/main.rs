@@ -38,13 +38,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let config = Arc::new(Config::from_env().map_err(std::io::Error::other)?);
-    // RTen reads this once when its shared Rayon pool is first initialized.
-    // Bound its CPU workers independently from Tokio's blocking pool.
-    unsafe { std::env::set_var("RTEN_NUM_THREADS", config.beat_this_threads.to_string()) };
-    tracing::info!(
-        threads = config.beat_this_threads,
-        "configured Beat This RTen CPU workers"
-    );
     storage::prepare_root(&config.upload_dir).await?;
     let pool = PgPoolOptions::new()
         .max_connections(config.database_max_connections)
