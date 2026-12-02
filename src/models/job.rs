@@ -15,15 +15,6 @@ pub enum JobStatus {
 }
 
 impl JobStatus {
-    pub fn as_db(&self) -> &'static str {
-        match self {
-            Self::Queued => "QUEUED",
-            Self::Running => "RUNNING",
-            Self::Succeeded => "SUCCEEDED",
-            Self::Failed => "FAILED",
-            Self::Cancelled => "CANCELLED",
-        }
-    }
     pub fn can_cancel(&self) -> bool {
         matches!(self, Self::Queued | Self::Running)
     }
