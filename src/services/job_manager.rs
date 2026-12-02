@@ -694,19 +694,6 @@ impl JobManager {
             (analysis_id, analysis)
         };
 
-            if self.cancel_finalization_if_requested(job_id).await {
-                return Ok(false);
-            }
-            self.stage_progress(
-                job_id,
-                "BEAT_ANALYSIS",
-                99.1,
-                "Beat This analysis completed".into(),
-            )
-            .await;
-            (analysis_id, analysis)
-        };
-
         if self.cancel_finalization_if_requested(job_id).await {
             return Ok(false);
         }
