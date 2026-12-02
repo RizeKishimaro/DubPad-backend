@@ -316,69 +316,6 @@ impl JobManager {
             .await;
             return Ok(());
         }
-        if job
-            .request_metadata
-            .get("analysis_strategy")
-            .and_then(Value::as_str)
-            == Some("mix_first")
-        {
-            self.emit_named(
-                job.id,
-                "beat_analysis.started",
-                "Analyzing original mix before separation",
-            )
-            .await;
-            if let Err(error) = sqlx::query("INSERT INTO beat_analyses (separation_job_id,status,input_stem,sample_rate,channels,frame_count,model_version) VALUES ($1,'RUNNING','mix',$2,$3,$4,$5)")
-                .bind(job.id).bind(sample_rate).bind(channels).bind(frame_count).bind(&self.config.beat_this_model_version).execute(&self.db).await {
-                self.fail(job.id, format!("could not create mix analysis state: {error}")).await; return Ok(());
-            }
-            let mix_path = std::path::PathBuf::from(&stored_path);
-            let mel = self.config.beat_this_mel_model.clone();
-            let model = self.config.beat_this_model.clone();
-            let version = self.config.beat_this_model_version.clone();
-            let mix_analysis = tokio::task::spawn_blocking(move || {
-                crate::routes::beat_analysis::analyze_wav(
-                    &mix_path,
-                    sample_rate as u32,
-                    channels as u16,
-                    frame_count as u64,
-                    "mix",
-                    &mel,
-                    &model,
-                    version,
-                )
-            })
-            .await;
-            let (analysis, elapsed_ms) = match mix_analysis {
-                Ok(Ok(value)) => value,
-                Ok(Err(error)) => {
-                    let _ = sqlx::query("UPDATE beat_analyses SET status='FAILED',error_message=$2,finished_at=now(),updated_at=now() WHERE separation_job_id=$1 AND input_stem='mix'").bind(job.id).bind(&error).execute(&self.db).await;
-                    self.fail(
-                        job.id,
-                        format!("mix-first Beat This analysis failed: {error}"),
-                    )
-                    .await;
-                    return Ok(());
-                }
-                Err(error) => {
-                    let _ = sqlx::query("UPDATE beat_analyses SET status='FAILED',error_message=$2,finished_at=now(),updated_at=now() WHERE separation_job_id=$1 AND input_stem='mix'").bind(job.id).bind(error.to_string()).execute(&self.db).await;
-                    self.fail(job.id, format!("mix-first Beat This task failed: {error}"))
-                        .await;
-                    return Ok(());
-                }
-            };
-            if let Err(error) = sqlx::query("UPDATE beat_analyses SET status='SUCCEEDED',result=$2,error_message=NULL,finished_at=now(),updated_at=now() WHERE separation_job_id=$1 AND input_stem='mix'")
-                .bind(job.id).bind(&analysis).execute(&self.db).await {
-                self.fail(job.id, format!("could not persist mix analysis: {error}")).await; return Ok(());
-            }
-            self.stage_progress(
-                job.id,
-                "BEAT_ANALYSIS",
-                20.0,
-                format!("Original mix beat analysis completed ({elapsed_ms} ms)"),
-            )
-            .await;
-        }
         self.stage_progress(
             job.id,
             "STEM_SEPARATION",
