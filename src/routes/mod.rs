@@ -25,7 +25,6 @@ use crate::{services::job_manager::JobEvent, state::AppState};
         health::health,
         projects::create_project,
         projects::get_project,
-        projects::get_project_analysis,
         audio::upload_audio,
         audio::list_audio,
         jobs::create_job,
@@ -36,7 +35,6 @@ use crate::{services::job_manager::JobEvent, state::AppState};
         stems::get_stem,
         stems::get_project_stem,
     ),
-    components(schemas(crate::models::beat_analysis::BeatAnalysisJob))
 )]
 pub struct ApiDoc;
 
@@ -46,10 +44,6 @@ pub fn router(state: AppState, max_upload_bytes: usize) -> Router {
         .route("/health", get(health::health))
         .route("/projects", post(projects::create_project))
         .route("/projects/{project_id}", get(projects::get_project))
-        .route(
-            "/projects/{project_id}/analysis",
-            get(projects::get_project_analysis),
-        )
         .route(
             "/projects/{project_id}/stems/{stem_name}",
             get(stems::get_project_stem),
