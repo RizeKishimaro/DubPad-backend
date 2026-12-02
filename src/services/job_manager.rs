@@ -681,6 +681,19 @@ impl JobManager {
             };
             let (analysis, elapsed_ms) = analyzed;
             tracing::info!(job_id = %job_id, stage = "BEAT_ANALYSIS", elapsed_ms, wall_ms = analysis_started.elapsed().as_millis(), stage_ms = %analysis["analysis_metadata"]["stages_ms"], "Beat This analysis completed");
+            if let Err(error) = sqlx::query("UPDATE beat_analyses SET status='SUCCEEDED',result=$2,error_message=NULL,finished_at=now(),updated_at=now() WHERE id=$1")
+                .bind(analysis_id).bind(&analysis).execute(&self.db).await {
+                return Err(format!("persist whole-song drum analysis result: {error}"));
+            }
+            self.emit_named(
+                job_id,
+                "beat_analysis.completed",
+                "Whole-song drum analysis completed; deriving the shared stem timeline",
+            )
+            .await;
+            (analysis_id, analysis)
+        };
+
             if self.cancel_finalization_if_requested(job_id).await {
                 return Ok(false);
             }
