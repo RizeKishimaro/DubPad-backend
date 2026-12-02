@@ -3,7 +3,6 @@ use axum::{
     extract::{Path, State, rejection::JsonRejection},
 };
 use serde::Serialize;
-use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
@@ -23,7 +22,6 @@ pub struct ProjectDetails {
     audio_assets: Vec<AudioAsset>,
     jobs: Vec<ProcessingJob>,
     stems: Vec<ProjectStemView>,
-    beat_grid: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -104,25 +102,11 @@ pub async fn get_project(
             file_size_bytes: stem.file_size_bytes,
         })
         .collect();
-    let beat_grid = sqlx::query_scalar::<_, Value>("SELECT ba.result FROM beat_analyses ba JOIN processing_jobs j ON j.id=ba.separation_job_id WHERE j.project_id=$1 AND j.status='SUCCEEDED' AND ba.status='SUCCEEDED' ORDER BY ba.finished_at DESC NULLS LAST, ba.created_at DESC LIMIT 1")
-        .bind(project_id).fetch_optional(&state.db).await?;
     Ok(Json(ProjectDetails {
         project,
         audio_assets,
         jobs,
         stems,
-        beat_grid,
     }))
 }
 
-#[utoipa::path(get, path = "/api/v1/projects/{project_id}/analysis", params(("project_id" = Uuid, Path, description = "Project UUID")), responses((status = 200, description = "Most recent saved project beat grid"), (status = 404, description = "Project or analysis not found")))]
-pub async fn get_project_analysis(
-    State(state): State<AppState>,
-    Path(project_id): Path<String>,
-) -> Result<Json<Value>, AppError> {
-    let project_id = Uuid::parse_str(&project_id)
-        .map_err(|_| AppError::BadRequest("project_id must be a UUID".into()))?;
-    let result = sqlx::query_scalar::<_, Value>("SELECT ba.result FROM beat_analyses ba JOIN processing_jobs j ON j.id=ba.separation_job_id WHERE j.project_id=$1 AND j.status='SUCCEEDED' AND ba.status='SUCCEEDED' ORDER BY ba.finished_at DESC NULLS LAST, ba.created_at DESC LIMIT 1")
-        .bind(project_id).fetch_optional(&state.db).await?.ok_or(AppError::NotFound)?;
-    Ok(Json(result))
-}
