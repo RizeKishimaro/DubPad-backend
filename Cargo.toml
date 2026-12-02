@@ -6,7 +6,6 @@ publish = false
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart", "ws"] }
-beat-this = { version = "1.1.0", default-features = false }
 chrono = { version = "0.4", features = ["serde"] }
 dotenvy = "0.15"
 futures-util = "0.3"
