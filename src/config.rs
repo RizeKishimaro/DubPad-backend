@@ -14,10 +14,6 @@ pub struct Config {
     pub demucs_worker_script: PathBuf,
     pub demucs_cancel_timeout: Duration,
     pub demucs_startup_timeout: Duration,
-    pub beat_this_mel_model: PathBuf,
-    pub beat_this_model: PathBuf,
-    pub beat_this_model_version: Option<String>,
-    pub beat_this_threads: usize,
     pub audio_job_ttl: Duration,
 }
 
@@ -35,16 +31,9 @@ impl Config {
         }
         let max_upload_bytes = value("MAX_UPLOAD_BYTES", 1_073_741_824_usize)?;
         let job_concurrency = value("JOB_CONCURRENCY", 1_usize)?;
-        let beat_this_threads = value(
-            "BEAT_THIS_THREADS",
-            std::thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(1)
-                .min(16),
-        )?;
-        if max_upload_bytes == 0 || job_concurrency == 0 || beat_this_threads == 0 {
+        if max_upload_bytes == 0 || job_concurrency == 0 {
             return Err(
-                "MAX_UPLOAD_BYTES, JOB_CONCURRENCY and BEAT_THIS_THREADS must be positive".into(),
+                "MAX_UPLOAD_BYTES and JOB_CONCURRENCY must be positive".into(),
             );
         }
         if job_concurrency != 1 {
@@ -95,17 +84,6 @@ impl Config {
                 "DEMUCS_STARTUP_TIMEOUT_SECS",
                 600_u64,
             )?),
-            beat_this_mel_model: PathBuf::from(
-                env::var("BEAT_THIS_MEL_MODEL")
-                    .unwrap_or_else(|_| "./models/mel_spectrogram.onnx".into()),
-            ),
-            beat_this_model: PathBuf::from(
-                env::var("BEAT_THIS_MODEL").unwrap_or_else(|_| "./models/beat_this.onnx".into()),
-            ),
-            beat_this_model_version: env::var("BEAT_THIS_MODEL_VERSION")
-                .ok()
-                .filter(|value| !value.trim().is_empty()),
-            beat_this_threads,
             audio_job_ttl: Duration::from_secs(audio_job_ttl_secs),
         })
     }
