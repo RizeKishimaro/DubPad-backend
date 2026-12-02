@@ -41,7 +41,6 @@ pub struct ProjectStem {
     pub created_at: DateTime<Utc>,
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::StemMetadata;

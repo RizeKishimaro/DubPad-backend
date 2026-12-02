@@ -495,7 +495,7 @@ mod tests {
         let root = temp_root();
         let id = Uuid::new_v4();
         write_stem(&root, id, "drums", b"RIFFexample");
-        let result = serde_json::json!({"stems":{"drums":{"sample_rate":48000,"channels":2,"frame_count":96000,"path":"/must/not/be/trusted"}}});
+        let result = serde_json::json!({"stems":{"drums":{"sample_rate":48000,"channels":2,"source_sample_start":0,"source_sample_end":96000,"frame_count":96000,"path":"/must/not/be/trusted"}}});
         let response = list_from_result(id, "SUCCEEDED", &result, &root)
             .await
             .unwrap();
