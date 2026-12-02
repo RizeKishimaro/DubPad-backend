@@ -937,6 +937,7 @@ pub(crate) fn build_beat_grid(
         is_downbeat: bool,
         sample_rate: u32,
         frames: u64,
+        previous_sample: &mut Option<u64>,
     ) -> Result<Value, String> {
         let time = event
             .get("time_seconds")
@@ -953,6 +954,14 @@ pub(crate) fn build_beat_grid(
                 "detector event {index} is outside the original frame timeline or has inconsistent sample mapping"
             ));
         }
+        if let Some(previous) = *previous_sample
+            && sample <= previous
+        {
+            return Err(format!(
+                "detector event {index} is not strictly increasing on the original frame timeline"
+            ));
+        }
+        *previous_sample = Some(sample);
         let mut mapped = serde_json::Map::new();
         mapped.insert("timeSeconds".into(), json!(time));
         mapped.insert("samplePosition".into(), json!(sample));
@@ -964,21 +973,23 @@ pub(crate) fn build_beat_grid(
         Ok(Value::Object(mapped))
     }
 
+    let mut previous_beat_sample = None;
     let beats = detected
         .get("beats")
         .and_then(Value::as_array)
         .ok_or("Beat This result has no beat event array")?
         .iter()
         .enumerate()
-        .map(|(index, event)| map_event(event, index, false, sample_rate, frames))
+        .map(|(index, event)| map_event(event, index, false, sample_rate, frames, &mut previous_beat_sample))
         .collect::<Result<Vec<_>, _>>()?;
+    let mut previous_downbeat_sample = None;
     let downbeats = detected
         .get("downbeats")
         .and_then(Value::as_array)
         .ok_or("Beat This result has no downbeat event array")?
         .iter()
         .enumerate()
-        .map(|(index, event)| map_event(event, index, true, sample_rate, frames))
+        .map(|(index, event)| map_event(event, index, true, sample_rate, frames, &mut previous_downbeat_sample))
         .collect::<Result<Vec<_>, _>>()?;
     let mut stems = serde_json::Map::new();
     for stem in ["drums", "bass", "other", "vocals"] {
@@ -1076,6 +1087,31 @@ mod dispatch_tests {
         let encoded = serde_json::to_string(&grid).unwrap();
         let decoded: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, grid);
+    }
+
+    #[test]
+    fn beat_grid_rejects_non_monotonic_or_duplicate_source_frame_events() {
+        let unsorted_beats = serde_json::json!({
+            "beats": [
+                {"time_seconds": 0.5, "sample_position": 24_000},
+                {"time_seconds": 0.25, "sample_position": 12_000}
+            ],
+            "downbeats": []
+        });
+        assert!(build_beat_grid(
+            Uuid::new_v4(), Uuid::new_v4(), 48_000, 2, 96_000, 4, &unsorted_beats
+        ).is_err());
+
+        let duplicate_downbeats = serde_json::json!({
+            "beats": [],
+            "downbeats": [
+                {"time_seconds": 0.25, "sample_position": 12_000},
+                {"time_seconds": 0.25, "sample_position": 12_000}
+            ]
+        });
+        assert!(build_beat_grid(
+            Uuid::new_v4(), Uuid::new_v4(), 48_000, 2, 96_000, 4, &duplicate_downbeats
+        ).is_err());
     }
 
     #[test]
