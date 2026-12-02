@@ -596,8 +596,14 @@ impl JobManager {
                 json!({
                     "storageKey": key,
                     "url": format!("/api/v1/projects/{project_id}/stems/{stem}"),
-                    "sampleRate": sample_rate,
+                    "source_sample_start": 0_u64,
+                    "source_sample_end": frame_count,
+                    "sample_rate": sample_rate,
                     "channels": channels,
+                    "frame_count": frame_count,
+                    "sourceSampleStart": 0_u64,
+                    "sourceSampleEnd": frame_count,
+                    "sampleRate": sample_rate,
                     "frames": frame_count,
                     "durationSeconds": duration_seconds,
                     "fileSizeBytes": file_size
