@@ -278,8 +278,12 @@ async fn list_from_result(
         let frame_count = json_u64(metadata, "frame_count")?;
         let source_sample_start = json_u64(metadata, "source_sample_start")?;
         let source_sample_end = json_u64(metadata, "source_sample_end")?;
-        if sample_rate == 0 || channels == 0 || frame_count == 0 ||
-            source_sample_start != 0 || source_sample_end != frame_count {
+        if sample_rate == 0
+            || channels == 0
+            || frame_count == 0
+            || source_sample_start != 0
+            || source_sample_end != frame_count
+        {
             return Err(AppError::Internal(format!(
                 "invalid metadata stored for stem {name}"
             )));
