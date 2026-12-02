@@ -23,8 +23,6 @@ pub struct JobEvent {
     pub stem: Option<String>,
     pub stem_metadata: Option<Value>,
     pub chunk: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub analysis: Option<Value>,
     pub job_id: Uuid,
     pub status: String,
     pub progress: f64,
@@ -372,7 +370,6 @@ impl JobManager {
                                 stem: message.stem,
                                 stem_metadata: Some(stem_metadata),
                                 chunk: None,
-                                analysis: None,
                                 job_id: job.id,
                                 status: "RUNNING".into(),
                                 progress: job.progress,
@@ -425,7 +422,6 @@ impl JobManager {
                     stem: None,
                     stem_metadata: None,
                     chunk: None,
-                    analysis: None,
                     job_id: job.id,
                     status: job.status,
                     progress: job.progress,
@@ -447,7 +443,6 @@ impl JobManager {
                     stem: None,
                     stem_metadata: None,
                     chunk: None,
-                    analysis: None,
                     job_id: job.id,
                     status: job.status,
                     progress: job.progress,
@@ -503,7 +498,7 @@ impl JobManager {
             }
             Err(error) => {
                 let commit_check = sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(SELECT 1 FROM processing_jobs j WHERE j.id=$1 AND j.status='SUCCEEDED' AND (SELECT count(*) FROM project_stems s WHERE s.job_id=j.id)=4 AND EXISTS(SELECT 1 FROM beat_analyses a WHERE a.separation_job_id=j.id AND a.status='SUCCEEDED' AND a.result IS NOT NULL))",
+                    "SELECT EXISTS(SELECT 1 FROM processing_jobs j WHERE j.id=$1 AND j.status='SUCCEEDED' AND (SELECT count(*) FROM project_stems s WHERE s.job_id=j.id)=4 )",
                 )
                 .bind(job.id)
                 .fetch_one(&self.db)
@@ -528,14 +523,12 @@ impl JobManager {
                     {
                         self.emit(
                             &completed,
-                            Some("Full-length stems and beat grid completed".into()),
+                            Some("Full-length stems completed".into()),
                         );
                     }
                     return Ok(());
                 }
                 remove_new_assets(&newly_persisted).await;
-                let _ = sqlx::query("UPDATE beat_analyses SET status='FAILED',error_message=$2,finished_at=now(),updated_at=now() WHERE separation_job_id=$1 AND input_stem='drums' AND status='RUNNING'")
-                    .bind(job.id).bind(&error).execute(&self.db).await;
                 Err(error)
             }
         }
@@ -647,146 +640,9 @@ impl JobManager {
             return Ok(false);
         }
 
-        self.emit_named(
-            job_id,
-            "beat_analysis.started",
-            "Analyzing the complete drums stem before finalizing the shared arrangement timeline",
-        )
-        .await;
-        let (analysis_id, detected) = {
-            let analysis_id = sqlx::query_scalar::<_, Uuid>(
-                "INSERT INTO beat_analyses (separation_job_id,status,input_stem,sample_rate,channels,frame_count,model_version) VALUES ($1,'RUNNING','drums',$2,$3,$4,$5) RETURNING id",
-            )
-            .bind(job_id)
-            .bind(sample_rate_i32)
-            .bind(channels_i16)
-            .bind(frame_count_i64)
-            .bind(&self.config.beat_this_model_version)
-            .fetch_one(&self.db)
-            .await
-            .map_err(|error| format!("create drums Beat This state: {error}"))?;
-
-            self.stage_progress(
-                job_id,
-                "BEAT_ANALYSIS",
-                98.1,
-                "Analyzing the separated drums stem with Beat This".into(),
-            )
-            .await;
-            let analysis_started = Instant::now();
-            tracing::info!(job_id = %job_id, stage = "BEAT_ANALYSIS", "Beat This analysis started");
-            let mel = self.config.beat_this_mel_model.clone();
-            let model = self.config.beat_this_model.clone();
-            let version = self.config.beat_this_model_version.clone();
-            let drum_path = attempt_dir.join("drums.wav");
-            let analysis_work = tokio::task::spawn_blocking(move || {
-                crate::routes::beat_analysis::analyze_wav(
-                    crate::routes::beat_analysis::BeatAnalysisInput {
-                        path: &drum_path,
-                        sample_rate,
-                        channels,
-                        frame_count,
-                        input_stem: "drums",
-                        mel_model: &mel,
-                        beat_model: &model,
-                        model_version: version,
-                    },
-                )
-            });
-            tokio::pin!(analysis_work);
-            let mut heartbeat = time::interval(Duration::from_secs(10));
-            let analyzed = loop {
-                tokio::select! {
-                    result = &mut analysis_work => {
-                        break result
-                            .map_err(|error| format!("Beat This task failed: {error}"))?
-                            .map_err(|error| format!("Beat This analysis failed: {error}"))?;
-                    }
-                    _ = heartbeat.tick() => {
-                        let elapsed = analysis_started.elapsed();
-                        let cancel_requested = self.is_cancel_requested(job_id).await;
-                        let message = if cancel_requested {
-                            format!("Beat This still running after {}s; cancellation will be applied when inference returns", elapsed.as_secs())
-                        } else {
-                            format!("Beat This still running ({:.1}s elapsed)", elapsed.as_secs_f64())
-                        };
-                        self.stage_progress(job_id, "BEAT_ANALYSIS", 98.1, message).await;
-                        tracing::info!(job_id = %job_id, stage = "BEAT_ANALYSIS", elapsed_ms = elapsed.as_millis(), cancel_requested, "Beat This analysis in progress");
-                    }
-                }
-            };
-            let (analysis, elapsed_ms) = analyzed;
-            tracing::info!(job_id = %job_id, stage = "BEAT_ANALYSIS", elapsed_ms, wall_ms = analysis_started.elapsed().as_millis(), stage_ms = %analysis["analysis_metadata"]["stages_ms"], "Beat This analysis completed");
-            if let Err(error) = sqlx::query("UPDATE beat_analyses SET status='SUCCEEDED',result=$2,error_message=NULL,finished_at=now(),updated_at=now() WHERE id=$1")
-                .bind(analysis_id).bind(&analysis).execute(&self.db).await {
-                return Err(format!("persist whole-song drum analysis result: {error}"));
-            }
-            self.emit_named(
-                job_id,
-                "beat_analysis.completed",
-                "Whole-song drum analysis completed; deriving the shared stem timeline",
-            )
-            .await;
-            (analysis_id, analysis)
-        };
-
-        if self.cancel_finalization_if_requested(job_id).await {
-            return Ok(false);
-        }
-        let beats_per_bar = job
-            .request_metadata
-            .pointer("/quantization/beats_per_bar")
-            .and_then(Value::as_u64)
-            .and_then(|value| u8::try_from(value).ok())
-            .filter(|value| (2..=12).contains(value))
-            .unwrap_or(4);
-        let detected_input = detected
-            .get("input_stem")
-            .and_then(Value::as_str)
-            .unwrap_or("drums");
-        if detected_input != "drums" {
-            return Err(format!(
-                "DubPad requires whole-song drum analysis before arrangement publication; got {detected_input}"
-            ));
-        }
-        let downbeats = detected
-            .get("downbeats")
-            .and_then(Value::as_array)
-            .filter(|events| !events.is_empty())
-            .ok_or(
-                "whole-song drum analysis returned no downbeats; arrangement publication refused",
-            )?;
-        if downbeats.iter().any(|event| {
-            event
-                .get("sample_position")
-                .and_then(Value::as_u64)
-                .is_none()
-                || event.get("time_seconds").and_then(Value::as_f64).is_none()
-        }) {
-            return Err("whole-song drum analysis returned invalid frame timestamps".into());
-        }
-        let beat_grid = build_beat_grid(
-            job_id,
-            project_id,
-            sample_rate,
-            channels,
-            frame_count,
-            beats_per_bar,
-            &detected,
-        )?;
-        self.stage_progress(
-            job_id,
-            "ANALYSIS_PERSISTENCE",
-            99.5,
-            "Persisting versioned beat-grid JSON".into(),
-        )
-        .await;
-        tracing::info!(job_id = %job_id, stage = "ANALYSIS_PERSISTENCE", beat_count = beat_grid["analysis"]["beats"].as_array().map_or(0, Vec::len), downbeat_count = beat_grid["analysis"]["downbeats"].as_array().map_or(0, Vec::len), "beat grid persistence started");
-
         let result_metadata = json!({
             "schemaVersion": 1,
             "projectId": project_id,
-            "analysisUrl": format!("/api/v1/jobs/{job_id}/analysis"),
             "stems": persisted_stems
         });
         let stem_records: Vec<(String, String, i32, i16, i64, i64)> = STEMS
@@ -824,9 +680,6 @@ impl JobManager {
         .execute(&mut *tx)
         .await
         .map_err(|error| format!("persist permanent original audio reference: {error}"))?;
-        sqlx::query("UPDATE beat_analyses SET status='SUCCEEDED',result=$2,error_message=NULL,finished_at=now(),updated_at=now() WHERE id=$1")
-            .bind(analysis_id).bind(&beat_grid).execute(&mut *tx).await
-            .map_err(|error| format!("persist beat-grid JSON: {error}"))?;
         let completed_job = sqlx::query_as::<_, ProcessingJob>("UPDATE processing_jobs SET status='SUCCEEDED',cancel_requested=false,progress=100,result_metadata=$2,finished_at=now(),expires_at=NULL,updated_at=now() WHERE id=$1 AND status='RUNNING' RETURNING *")
             .bind(job_id).bind(&result_metadata).fetch_optional(&mut *tx).await
             .map_err(|error| format!("persist completed separation job: {error}"))?
@@ -846,23 +699,8 @@ impl JobManager {
             );
         }
 
-        let _ = self.events.send(JobEvent {
-            event: "beat_analysis.completed".into(),
-            stage: Some("ANALYSIS_PERSISTENCE".into()),
-            stem: None,
-            stem_metadata: None,
-            chunk: None,
-            analysis: Some(beat_grid),
-            job_id,
-            status: "SUCCEEDED".into(),
-            progress: 100.0,
-            message: Some("Complete beat grid and four full-length stems persisted".into()),
-        });
-        self.emit(
-            &completed_job,
-            Some("Full-length stems and beat grid completed".into()),
-        );
-        tracing::info!(job_id = %job_id, project_id = %project_id, stage = "COMPLETED", elapsed_ms = started.elapsed().as_millis(), "project stem set and beat grid committed");
+        self.emit(&completed_job, Some("Full-length stems completed".into()));
+        tracing::info!(job_id = %job_id, project_id = %project_id, stage = "COMPLETED", elapsed_ms = started.elapsed().as_millis(), "project stem set committed");
         Ok(true)
     }
 
@@ -877,29 +715,6 @@ impl JobManager {
             Err(error) => tracing::error!(job_id = %id, %error, "could not persist cancellation during finalization"),
         }
         true
-    }
-
-    async fn emit_named(&self, id: Uuid, event_name: &str, message: impl Into<String>) {
-        if let Ok(Some(job)) = sqlx::query_as::<_, ProcessingJob>(
-            "SELECT * FROM processing_jobs WHERE id=$1 AND status='RUNNING'",
-        )
-        .bind(id)
-        .fetch_optional(&self.db)
-        .await
-        {
-            let _ = self.events.send(JobEvent {
-                event: event_name.into(),
-                stage: None,
-                stem: None,
-                stem_metadata: None,
-                chunk: None,
-                analysis: None,
-                job_id: id,
-                status: job.status,
-                progress: job.progress,
-                message: Some(message.into()),
-            });
-        }
     }
 
     async fn cancel_acknowledged(&self, id: Uuid) {
@@ -923,7 +738,6 @@ impl JobManager {
             stem: None,
             stem_metadata: None,
             chunk: None,
-            analysis: None,
         });
     }
 }
@@ -962,127 +776,6 @@ fn worker_progress(progress: f64) -> f64 {
     progress.clamp(0.0, 100.0) * 0.97
 }
 
-pub(crate) fn build_beat_grid(
-    job_id: Uuid,
-    project_id: Uuid,
-    sample_rate: u32,
-    channels: u16,
-    frames: u64,
-    beats_per_bar: u8,
-    detected: &Value,
-) -> Result<Value, String> {
-    fn map_event(
-        event: &Value,
-        index: usize,
-        is_downbeat: bool,
-        sample_rate: u32,
-        frames: u64,
-        previous_sample: &mut Option<u64>,
-    ) -> Result<Value, String> {
-        let time = event
-            .get("time_seconds")
-            .and_then(Value::as_f64)
-            .filter(|time| time.is_finite() && *time >= 0.0)
-            .ok_or_else(|| format!("detector event {index} has an invalid timestamp"))?;
-        let sample = event
-            .get("sample_position")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| format!("detector event {index} has no frame sample position"))?;
-        let expected_sample = (time * f64::from(sample_rate)).round() as u64;
-        if sample != expected_sample || sample >= frames {
-            return Err(format!(
-                "detector event {index} is outside the original frame timeline or has inconsistent sample mapping"
-            ));
-        }
-        if let Some(previous) = *previous_sample
-            && sample <= previous
-        {
-            return Err(format!(
-                "detector event {index} is not strictly increasing on the original frame timeline"
-            ));
-        }
-        *previous_sample = Some(sample);
-        let mut mapped = serde_json::Map::new();
-        mapped.insert("timeSeconds".into(), json!(time));
-        mapped.insert("samplePosition".into(), json!(sample));
-        if !is_downbeat
-            && let Some(beat_number) = event.get("beat_number_in_bar")
-            && !beat_number.is_null()
-        {
-            mapped.insert("beatNumberInBar".into(), beat_number.clone());
-        }
-        Ok(Value::Object(mapped))
-    }
-
-    let mut previous_beat_sample = None;
-    let beats = detected
-        .get("beats")
-        .and_then(Value::as_array)
-        .ok_or("Beat This result has no beat event array")?
-        .iter()
-        .enumerate()
-        .map(|(index, event)| {
-            map_event(
-                event,
-                index,
-                false,
-                sample_rate,
-                frames,
-                &mut previous_beat_sample,
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut previous_downbeat_sample = None;
-    let downbeats = detected
-        .get("downbeats")
-        .and_then(Value::as_array)
-        .ok_or("Beat This result has no downbeat event array")?
-        .iter()
-        .enumerate()
-        .map(|(index, event)| {
-            map_event(
-                event,
-                index,
-                true,
-                sample_rate,
-                frames,
-                &mut previous_downbeat_sample,
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut stems = serde_json::Map::new();
-    for stem in ["drums", "bass", "other", "vocals"] {
-        stems.insert(
-            stem.into(),
-            json!(format!("/api/v1/projects/{project_id}/stems/{stem}")),
-        );
-    }
-    Ok(json!({
-        "schemaVersion": 1,
-        "jobId": job_id,
-        "projectId": project_id,
-        "audio": {
-            "sampleRate": sample_rate,
-            "channels": channels,
-            "frames": frames,
-            "durationSeconds": frames as f64 / f64::from(sample_rate),
-            "samplePositionUnit": "frames",
-            "stems": stems
-        },
-        "analysis": {
-            "engine": detected.get("detection_engine").cloned().unwrap_or_else(|| json!("beat-this-rs")),
-            "engineVersion": detected.get("engine_version").cloned().unwrap_or(Value::Null),
-            "modelVersion": detected.get("model_version").cloned().unwrap_or(Value::Null),
-            "inputStem": detected.get("input_stem").cloned().unwrap_or_else(|| json!("drums")),
-            "bpm": detected.get("bpm").cloned().unwrap_or(Value::Null),
-            "beatsPerBar": beats_per_bar,
-            "beats": beats,
-            "downbeats": downbeats,
-            "metadata": detected.get("analysis_metadata").cloned().unwrap_or(Value::Null)
-        }
-    }))
-}
-
 async fn remove_new_assets(paths: &[std::path::PathBuf]) {
     for path in paths {
         if let Err(error) = tokio::fs::remove_file(path).await
@@ -1095,7 +788,7 @@ async fn remove_new_assets(paths: &[std::path::PathBuf]) {
 
 #[cfg(test)]
 mod dispatch_tests {
-    use super::{build_beat_grid, claim_queued, worker_progress, worker_restart_delay};
+    use super::{claim_queued, worker_progress, worker_restart_delay};
     use sqlx::postgres::PgPoolOptions;
     use std::time::Duration;
     use uuid::Uuid;
@@ -1117,115 +810,6 @@ mod dispatch_tests {
         let inference = worker_progress(100.0);
         assert_eq!(inference, 97.0);
         assert_eq!(worker_progress(f64::NAN), 0.0);
-    }
-
-    #[test]
-    fn beat_grid_serialization_keeps_frame_positions_and_empty_downbeats() {
-        let job_id = Uuid::new_v4();
-        let project_id = Uuid::new_v4();
-        let detected = serde_json::json!({
-            "bpm": 120.0,
-            "detection_engine": "beat-this-rs",
-            "engine_version": "1.1.0",
-            "input_stem": "drums",
-            "beats": [{"time_seconds": 0.25, "sample_position": 12000, "beat_number_in_bar": 1}],
-            "downbeats": [],
-            "analysis_metadata": {"source_rate": 48000}
-        });
-        let grid = build_beat_grid(job_id, project_id, 48_000, 2, 96_000, 4, &detected)
-            .expect("serialize complete beat grid");
-        assert_eq!(grid["audio"]["frames"], 96_000);
-        assert_eq!(grid["audio"]["samplePositionUnit"], "frames");
-        assert_eq!(grid["analysis"]["beats"][0]["samplePosition"], 12_000);
-        assert!(grid["analysis"]["beats"][0].get("bar").is_none());
-        assert_eq!(grid["analysis"]["downbeats"], serde_json::json!([]));
-        assert_eq!(
-            grid["audio"]["stems"]["drums"],
-            format!("/api/v1/projects/{project_id}/stems/drums")
-        );
-        let encoded = serde_json::to_string(&grid).unwrap();
-        let decoded: serde_json::Value = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded, grid);
-    }
-
-    #[test]
-    fn beat_grid_rejects_non_monotonic_or_duplicate_source_frame_events() {
-        let unsorted_beats = serde_json::json!({
-            "beats": [
-                {"time_seconds": 0.5, "sample_position": 24_000},
-                {"time_seconds": 0.25, "sample_position": 12_000}
-            ],
-            "downbeats": []
-        });
-        assert!(
-            build_beat_grid(
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                48_000,
-                2,
-                96_000,
-                4,
-                &unsorted_beats
-            )
-            .is_err()
-        );
-
-        let duplicate_downbeats = serde_json::json!({
-            "beats": [],
-            "downbeats": [
-                {"time_seconds": 0.25, "sample_position": 12_000},
-                {"time_seconds": 0.25, "sample_position": 12_000}
-            ]
-        });
-        assert!(
-            build_beat_grid(
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                48_000,
-                2,
-                96_000,
-                4,
-                &duplicate_downbeats
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn beat_grid_rejects_sample_positions_outside_or_inconsistent_with_source_timeline() {
-        let detected = serde_json::json!({
-            "beats": [{"time_seconds": 0.25, "sample_position": 12_001}],
-            "downbeats": []
-        });
-        assert!(
-            build_beat_grid(
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                48_000,
-                2,
-                96_000,
-                4,
-                &detected
-            )
-            .is_err()
-        );
-
-        let event_at_exclusive_end = serde_json::json!({
-            "beats": [{"time_seconds": 2.0, "sample_position": 96_000}],
-            "downbeats": []
-        });
-        assert!(
-            build_beat_grid(
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                48_000,
-                2,
-                96_000,
-                4,
-                &event_at_exclusive_end
-            )
-            .is_err()
-        );
     }
 
     #[tokio::test]

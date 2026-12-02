@@ -1962,7 +1962,6 @@ name = "soniclab-backend"
 version = "10.2.2"
 dependencies = [
  "axum",
- "beat-this",
  "chrono",
  "dotenvy",
  "futures-util",
