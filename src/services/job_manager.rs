@@ -359,11 +359,18 @@ impl JobManager {
                         }
                         "stem.completed" if message.job_id == Some(job.id) => {
                             let stem_name = message.stem.as_deref().unwrap_or("unknown").to_owned();
+                            let mut stem_metadata = message.stem_metadata.unwrap_or(Value::Null);
+                            if let Some(metadata) = stem_metadata.as_object_mut()
+                                && let Some(frame_count) = metadata.get("frame_count").and_then(Value::as_u64)
+                            {
+                                metadata.insert("source_sample_start".into(), json!(0_u64));
+                                metadata.insert("source_sample_end".into(), json!(frame_count));
+                            }
                             let _ = self.events.send(JobEvent {
                                 event: "stem.completed".into(),
                                 stage: Some("STEM_SEPARATION".into()),
                                 stem: message.stem,
-                                stem_metadata: message.stem_metadata,
+                                stem_metadata: Some(stem_metadata),
                                 chunk: None,
                                 analysis: None,
                                 job_id: job.id,
@@ -596,8 +603,14 @@ impl JobManager {
                 json!({
                     "storageKey": key,
                     "url": format!("/api/v1/projects/{project_id}/stems/{stem}"),
-                    "sampleRate": sample_rate,
+                    "source_sample_start": 0_u64,
+                    "source_sample_end": frame_count,
+                    "sample_rate": sample_rate,
                     "channels": channels,
+                    "frame_count": frame_count,
+                    "sourceSampleStart": 0_u64,
+                    "sourceSampleEnd": frame_count,
+                    "sampleRate": sample_rate,
                     "frames": frame_count,
                     "durationSeconds": duration_seconds,
                     "fileSizeBytes": file_size
@@ -976,7 +989,7 @@ pub(crate) fn build_beat_grid(
             .and_then(Value::as_u64)
             .ok_or_else(|| format!("detector event {index} has no frame sample position"))?;
         let expected_sample = (time * f64::from(sample_rate)).round() as u64;
-        if sample != expected_sample || sample > frames {
+        if sample != expected_sample || sample >= frames {
             return Err(format!(
                 "detector event {index} is outside the original frame timeline or has inconsistent sample mapping"
             ));
@@ -1193,6 +1206,23 @@ mod dispatch_tests {
                 96_000,
                 4,
                 &detected
+            )
+            .is_err()
+        );
+
+        let event_at_exclusive_end = serde_json::json!({
+            "beats": [{"time_seconds": 2.0, "sample_position": 96_000}],
+            "downbeats": []
+        });
+        assert!(
+            build_beat_grid(
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                48_000,
+                2,
+                96_000,
+                4,
+                &event_at_exclusive_end
             )
             .is_err()
         );

@@ -34,6 +34,8 @@ pub struct ProjectStemView {
     sample_rate: i32,
     channels: i16,
     frames: i64,
+    source_sample_start: i64,
+    source_sample_end: i64,
     duration_seconds: f64,
     file_size_bytes: i64,
 }
@@ -96,6 +98,8 @@ pub async fn get_project(
             sample_rate: stem.sample_rate,
             channels: stem.channels,
             frames: stem.frame_count,
+            source_sample_start: 0,
+            source_sample_end: stem.frame_count,
             duration_seconds: stem.frame_count as f64 / f64::from(stem.sample_rate),
             file_size_bytes: stem.file_size_bytes,
         })

@@ -148,6 +148,8 @@ fn project_stem_list(job_id: Uuid, status: &str, rows: Vec<ProjectStem>) -> Stem
                 name: row.stem_name,
                 sample_rate: row.sample_rate as u32,
                 channels: row.channels as u16,
+                source_sample_start: 0,
+                source_sample_end: row.frame_count as u64,
                 frame_count: row.frame_count as u64,
                 duration_seconds: row.frame_count as f64 / f64::from(row.sample_rate),
                 audio_format: "wav".into(),
@@ -274,7 +276,14 @@ async fn list_from_result(
         let sample_rate = json_u64(metadata, "sample_rate")?;
         let channels = json_u64(metadata, "channels")?;
         let frame_count = json_u64(metadata, "frame_count")?;
-        if sample_rate == 0 || channels == 0 || frame_count == 0 {
+        let source_sample_start = json_u64(metadata, "source_sample_start")?;
+        let source_sample_end = json_u64(metadata, "source_sample_end")?;
+        if sample_rate == 0
+            || channels == 0
+            || frame_count == 0
+            || source_sample_start != 0
+            || source_sample_end != frame_count
+        {
             return Err(AppError::Internal(format!(
                 "invalid metadata stored for stem {name}"
             )));
@@ -286,6 +295,8 @@ async fn list_from_result(
                 .map_err(|_| AppError::Internal("invalid stem sample rate".into()))?,
             channels: u16::try_from(channels)
                 .map_err(|_| AppError::Internal("invalid stem channel count".into()))?,
+            source_sample_start,
+            source_sample_end,
             frame_count,
             duration_seconds: frame_count as f64 / sample_rate as f64,
             audio_format: "wav".into(),
