@@ -317,18 +317,18 @@ async fn execute_analysis(task: AnalysisTask) {
     }
 }
 
-struct BeatAnalysisInput<'a> {
-    path: &'a std::path::Path,
-    sample_rate: u32,
-    channels: u16,
-    frame_count: u64,
-    input_stem: &'a str,
-    mel_model: &'a std::path::Path,
-    beat_model: &'a std::path::Path,
-    model_version: Option<String>,
+pub(crate) struct BeatAnalysisInput<'a> {
+    pub(crate) path: &'a std::path::Path,
+    pub(crate) sample_rate: u32,
+    pub(crate) channels: u16,
+    pub(crate) frame_count: u64,
+    pub(crate) input_stem: &'a str,
+    pub(crate) mel_model: &'a std::path::Path,
+    pub(crate) beat_model: &'a std::path::Path,
+    pub(crate) model_version: Option<String>,
 }
 
-fn analyze_wav(input: BeatAnalysisInput<'_>) -> Result<(Value, u128), String> {
+pub(crate) fn analyze_wav(input: BeatAnalysisInput<'_>) -> Result<(Value, u128), String> {
     let BeatAnalysisInput {
         path,
         sample_rate,
