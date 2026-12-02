@@ -5,7 +5,7 @@ This is a breaking-change contract for DubPad Web and DubPad Backend.
 ## Invariants
 
 1. The uploaded original is the sole source-time authority. Its integer frame count and sample rate define the project timeline.
-2. Drum analysis runs on the complete, original-aligned drums stem. No musical chunk/section may be created, finalized, or exposed as an arrangement clip until the whole-song drum analysis has succeeded.
+2. Beat and downbeat analysis runs in the browser against the complete decoded original mix. The backend does not analyze drums or generate a beat grid. No musical section may be created or exposed as an arrangement clip until browser analysis and full-stem delivery have both succeeded.
 3. Every stem uses the same source origin (sample 0), source sample rate, and source frame count. For a source range `[startSample, endSample)`, every stem must expose exactly `endSample - startSample` frames.
 4. Wall-clock processing time, network delay, audio-device latency, Demucs segment overlap, and decoder rounding are never added to clip/timeline timestamps.
 5. Model context overlap is permitted only as an inference input. It is removed by slicing with integer source-frame boundaries before the result enters the arrangement.
@@ -15,9 +15,9 @@ This is a breaking-change contract for DubPad Web and DubPad Backend.
 
 ## Required pipeline
 
-`ORIGINAL_VALIDATED -> FULL_TRACK_DEMucs -> STEMS_VALIDATED -> DRUM_ANALYSIS_RUNNING -> DRUM_ANALYSIS_SUCCEEDED -> MASTER_SCHEDULE_BUILT -> STEMS_CUT_ON_MASTER_SAMPLES -> PROJECT_COMMITTED -> WEB_PLAYBACK`
+`ORIGINAL_VALIDATED -> [BROWSER_ANALYSIS || FULL_TRACK_DEMUCS] -> STEMS_VALIDATED -> MASTER_SCHEDULE_BUILT -> STEMS_CUT_ON_MASTER_SAMPLES -> PROJECT_COMMITTED -> WEB_PLAYBACK`
 
-The event contract must distinguish inference completion from arrangement readiness. A per-stem output event is not permission to expose an incomplete arrangement section. The final `analysis.completed`/project-ready event is emitted only after the master drum grid and all synchronized stem assets are committed.
+The backend job-completed event means only that all four full-length stems and the original audio are persisted and available. It is not an arrangement-ready event. The browser owns analysis, schedule construction, exact frame slicing, and arrangement publication; it must wait for both browser analysis and the complete stem set.
 
 ## Track 09 regression requirements
 
@@ -36,6 +36,6 @@ Run the same assertions over every stem and every output section (not just track
 
 - Source positions and segment positions are integer frames, not milliseconds.
 - Duration fields are derived display values only.
-- Backend manifests must carry `source_sample_start`, `source_sample_end`, `sample_rate`, `channels`, and `frame_count` for each stem.
+- Backend stem manifests must carry `source_sample_start`, `source_sample_end`, `sample_rate`, `channels`, and `frame_count` for each stem.
 - Web clients must validate the manifest before registering clips.
 - No hidden timing compensation constants or per-stem offset heuristics are allowed.
