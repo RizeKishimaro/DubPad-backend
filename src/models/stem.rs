@@ -10,6 +10,10 @@ pub struct StemMetadata {
     pub name: String,
     pub sample_rate: u32,
     pub channels: u16,
+    /// Inclusive source origin of this full-track stem, in frames.
+    pub source_sample_start: u64,
+    /// Exclusive source end of this full-track stem, in frames.
+    pub source_sample_end: u64,
     pub frame_count: u64,
     pub duration_seconds: f64,
     pub audio_format: String,
@@ -35,4 +39,29 @@ pub struct ProjectStem {
     pub frame_count: i64,
     pub file_size_bytes: i64,
     pub created_at: DateTime<Utc>,
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::StemMetadata;
+
+    #[test]
+    fn stem_metadata_serializes_half_open_source_frame_range() {
+        let metadata = StemMetadata {
+            name: "drums".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            source_sample_start: 0,
+            source_sample_end: 96_000,
+            frame_count: 96_000,
+            duration_seconds: 2.0,
+            audio_format: "wav".into(),
+            file_size_bytes: Some(384_044),
+        };
+        let value = serde_json::to_value(metadata).expect("serialize stem metadata");
+        assert_eq!(value["source_sample_start"], 0);
+        assert_eq!(value["source_sample_end"], 96_000);
+        assert_eq!(value["frame_count"], 96_000);
+    }
 }
