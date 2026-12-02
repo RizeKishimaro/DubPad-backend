@@ -498,7 +498,7 @@ impl JobManager {
             }
             Err(error) => {
                 let commit_check = sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(SELECT 1 FROM processing_jobs j WHERE j.id=$1 AND j.status='SUCCEEDED' AND (SELECT count(*) FROM project_stems s WHERE s.job_id=j.id)=4 AND true)",
+                    "SELECT EXISTS(SELECT 1 FROM processing_jobs j WHERE j.id=$1 AND j.status='SUCCEEDED' AND (SELECT count(*) FROM project_stems s WHERE s.job_id=j.id)=4 )",
                 )
                 .bind(job.id)
                 .fetch_one(&self.db)
