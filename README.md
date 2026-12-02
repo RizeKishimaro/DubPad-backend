@@ -44,7 +44,7 @@ Errors use `{ "error": { "code": "...", "message": "..." } }`.
 | `GET /api/v1/projects/:project_id/stems/:stem_name` | Stream a complete persistent WAV stem; supports HTTP byte ranges |
 | `POST /api/v1/projects/:project_id/audio` | Multipart upload: `file`, `sample_rate`, `channels`, `frame_count` |
 | `GET /api/v1/projects/:project_id/audio` | List audio metadata |
-| `POST /api/v1/projects/:project_id/jobs` | Create a separate job with `analysis_strategy` (`mix_first` or `drums_first`) and optional `beats_per_bar` (default `4`) |
+| `POST /api/v1/projects/:project_id/jobs` | Create a stem separation job |
 | `GET /api/v1/jobs/:job_id` | Read durable job state |
 | `POST /api/v1/jobs/:job_id/cancel` | Cancel a queued or running job |
 | `GET /api/v1/jobs/:job_id/events` | WebSocket; sends current state then matching progress events |
