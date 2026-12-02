@@ -668,14 +668,16 @@ impl JobManager {
             let drum_path = attempt_dir.join("drums.wav");
             let analysis_work = tokio::task::spawn_blocking(move || {
                 crate::routes::beat_analysis::analyze_wav(
-                    &drum_path,
-                    sample_rate,
-                    channels,
-                    frame_count,
-                    "drums",
-                    &mel,
-                    &model,
-                    version,
+                    crate::routes::beat_analysis::BeatAnalysisInput {
+                        path: &drum_path,
+                        sample_rate,
+                        channels,
+                        frame_count,
+                        input_stem: "drums",
+                        mel_model: &mel,
+                        beat_model: &model,
+                        model_version: version,
+                    },
                 )
             });
             tokio::pin!(analysis_work);
@@ -738,9 +740,14 @@ impl JobManager {
             .get("downbeats")
             .and_then(Value::as_array)
             .filter(|events| !events.is_empty())
-            .ok_or("whole-song drum analysis returned no downbeats; arrangement publication refused")?;
+            .ok_or(
+                "whole-song drum analysis returned no downbeats; arrangement publication refused",
+            )?;
         if downbeats.iter().any(|event| {
-            event.get("sample_position").and_then(Value::as_u64).is_none()
+            event
+                .get("sample_position")
+                .and_then(Value::as_u64)
+                .is_none()
                 || event.get("time_seconds").and_then(Value::as_f64).is_none()
         }) {
             return Err("whole-song drum analysis returned invalid frame timestamps".into());
@@ -1001,7 +1008,16 @@ pub(crate) fn build_beat_grid(
         .ok_or("Beat This result has no beat event array")?
         .iter()
         .enumerate()
-        .map(|(index, event)| map_event(event, index, false, sample_rate, frames, &mut previous_beat_sample))
+        .map(|(index, event)| {
+            map_event(
+                event,
+                index,
+                false,
+                sample_rate,
+                frames,
+                &mut previous_beat_sample,
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let mut previous_downbeat_sample = None;
     let downbeats = detected
@@ -1010,7 +1026,16 @@ pub(crate) fn build_beat_grid(
         .ok_or("Beat This result has no downbeat event array")?
         .iter()
         .enumerate()
-        .map(|(index, event)| map_event(event, index, true, sample_rate, frames, &mut previous_downbeat_sample))
+        .map(|(index, event)| {
+            map_event(
+                event,
+                index,
+                true,
+                sample_rate,
+                frames,
+                &mut previous_downbeat_sample,
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let mut stems = serde_json::Map::new();
     for stem in ["drums", "bass", "other", "vocals"] {
@@ -1119,9 +1144,18 @@ mod dispatch_tests {
             ],
             "downbeats": []
         });
-        assert!(build_beat_grid(
-            Uuid::new_v4(), Uuid::new_v4(), 48_000, 2, 96_000, 4, &unsorted_beats
-        ).is_err());
+        assert!(
+            build_beat_grid(
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                48_000,
+                2,
+                96_000,
+                4,
+                &unsorted_beats
+            )
+            .is_err()
+        );
 
         let duplicate_downbeats = serde_json::json!({
             "beats": [],
@@ -1130,9 +1164,18 @@ mod dispatch_tests {
                 {"time_seconds": 0.25, "sample_position": 12_000}
             ]
         });
-        assert!(build_beat_grid(
-            Uuid::new_v4(), Uuid::new_v4(), 48_000, 2, 96_000, 4, &duplicate_downbeats
-        ).is_err());
+        assert!(
+            build_beat_grid(
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                48_000,
+                2,
+                96_000,
+                4,
+                &duplicate_downbeats
+            )
+            .is_err()
+        );
     }
 
     #[test]
