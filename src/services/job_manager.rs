@@ -619,6 +619,12 @@ impl JobManager {
             return Ok(false);
         }
 
+        self.emit_named(
+            job_id,
+            "beat_analysis.started",
+            "Analyzing the complete drums stem before finalizing the shared arrangement timeline",
+        )
+        .await;
         let (analysis_id, detected) = {
             let analysis_id = sqlx::query_scalar::<_, Uuid>(
                 "INSERT INTO beat_analyses (separation_job_id,status,input_stem,sample_rate,channels,frame_count,model_version) VALUES ($1,'RUNNING','drums',$2,$3,$4,$5) RETURNING id",
