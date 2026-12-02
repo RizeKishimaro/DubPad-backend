@@ -800,10 +800,15 @@ impl JobManager {
             .await
             .map_err(|error| format!("commit persistent project outputs: {error}"))?;
 
-        if std::path::Path::new(original_path) != original_destination {
-            if let Err(error) = tokio::fs::remove_file(original_path).await {
-                tracing::warn!(job_id = %job_id, path = original_path, %error, "permanent original is committed but temporary upload copy could not be removed");
-            }
+        if std::path::Path::new(original_path) != original_destination
+            && let Err(error) = tokio::fs::remove_file(original_path).await
+        {
+            tracing::warn!(
+                job_id = %job_id,
+                path = original_path,
+                %error,
+                "permanent original is committed but temporary upload copy could not be removed"
+            );
         }
 
         let _ = self.events.send(JobEvent {
@@ -965,10 +970,11 @@ pub(crate) fn build_beat_grid(
         let mut mapped = serde_json::Map::new();
         mapped.insert("timeSeconds".into(), json!(time));
         mapped.insert("samplePosition".into(), json!(sample));
-        if !is_downbeat && let Some(beat_number) = event.get("beat_number_in_bar") {
-            if !beat_number.is_null() {
-                mapped.insert("beatNumberInBar".into(), beat_number.clone());
-            }
+        if !is_downbeat
+            && let Some(beat_number) = event.get("beat_number_in_bar")
+            && !beat_number.is_null()
+        {
+            mapped.insert("beatNumberInBar".into(), beat_number.clone());
         }
         Ok(Value::Object(mapped))
     }
