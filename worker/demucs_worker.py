@@ -406,6 +406,19 @@ def process(separator, command):
                 raise ValueError(f"Written output validation failed for {name}")
 
             # Save complete metadata for the final job result.
+            # The original file is the only timeline authority. Every model
+            # output must return to exactly the same frame range and clock.
+            # A resampler tail adjustment is diagnostic metadata only; it is
+            # never converted into a per-stem start offset.
+            if (
+                int(info.frames) != actual["frame_count"]
+                or int(info.samplerate) != actual["sample_rate"]
+                or int(info.channels) != actual["channels"]
+            ):
+                raise ValueError(
+                    f"{name} does not preserve the original source timeline"
+                )
+
             result["stems"][name] = {
                 "path": str(target),
                 "sample_rate": int(info.samplerate),
@@ -413,6 +426,8 @@ def process(separator, command):
                 "channels": int(info.channels),
                 "source_sample_start": 0,
                 "source_sample_end": actual["frame_count"],
+                "source_origin_sample": 0,
+                "timing_authority": "original_integer_frames",
                 "measured_processing_offset_samples": None,
                 "resample_frame_adjustment": adjustment,
             }

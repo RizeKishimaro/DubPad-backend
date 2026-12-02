@@ -316,69 +316,6 @@ impl JobManager {
             .await;
             return Ok(());
         }
-        if job
-            .request_metadata
-            .get("analysis_strategy")
-            .and_then(Value::as_str)
-            == Some("mix_first")
-        {
-            self.emit_named(
-                job.id,
-                "beat_analysis.started",
-                "Analyzing original mix before separation",
-            )
-            .await;
-            if let Err(error) = sqlx::query("INSERT INTO beat_analyses (separation_job_id,status,input_stem,sample_rate,channels,frame_count,model_version) VALUES ($1,'RUNNING','mix',$2,$3,$4,$5)")
-                .bind(job.id).bind(sample_rate).bind(channels).bind(frame_count).bind(&self.config.beat_this_model_version).execute(&self.db).await {
-                self.fail(job.id, format!("could not create mix analysis state: {error}")).await; return Ok(());
-            }
-            let mix_path = std::path::PathBuf::from(&stored_path);
-            let mel = self.config.beat_this_mel_model.clone();
-            let model = self.config.beat_this_model.clone();
-            let version = self.config.beat_this_model_version.clone();
-            let mix_analysis = tokio::task::spawn_blocking(move || {
-                crate::routes::beat_analysis::analyze_wav(
-                    &mix_path,
-                    sample_rate as u32,
-                    channels as u16,
-                    frame_count as u64,
-                    "mix",
-                    &mel,
-                    &model,
-                    version,
-                )
-            })
-            .await;
-            let (analysis, elapsed_ms) = match mix_analysis {
-                Ok(Ok(value)) => value,
-                Ok(Err(error)) => {
-                    let _ = sqlx::query("UPDATE beat_analyses SET status='FAILED',error_message=$2,finished_at=now(),updated_at=now() WHERE separation_job_id=$1 AND input_stem='mix'").bind(job.id).bind(&error).execute(&self.db).await;
-                    self.fail(
-                        job.id,
-                        format!("mix-first Beat This analysis failed: {error}"),
-                    )
-                    .await;
-                    return Ok(());
-                }
-                Err(error) => {
-                    let _ = sqlx::query("UPDATE beat_analyses SET status='FAILED',error_message=$2,finished_at=now(),updated_at=now() WHERE separation_job_id=$1 AND input_stem='mix'").bind(job.id).bind(error.to_string()).execute(&self.db).await;
-                    self.fail(job.id, format!("mix-first Beat This task failed: {error}"))
-                        .await;
-                    return Ok(());
-                }
-            };
-            if let Err(error) = sqlx::query("UPDATE beat_analyses SET status='SUCCEEDED',result=$2,error_message=NULL,finished_at=now(),updated_at=now() WHERE separation_job_id=$1 AND input_stem='mix'")
-                .bind(job.id).bind(&analysis).execute(&self.db).await {
-                self.fail(job.id, format!("could not persist mix analysis: {error}")).await; return Ok(());
-            }
-            self.stage_progress(
-                job.id,
-                "BEAT_ANALYSIS",
-                20.0,
-                format!("Original mix beat analysis completed ({elapsed_ms} ms)"),
-            )
-            .await;
-        }
         self.stage_progress(
             job.id,
             "STEM_SEPARATION",
@@ -682,21 +619,13 @@ impl JobManager {
             return Ok(false);
         }
 
-        let strategy = job
-            .request_metadata
-            .get("analysis_strategy")
-            .and_then(Value::as_str)
-            .unwrap_or("drums_first");
-        let (analysis_id, detected) = if strategy == "mix_first" {
-            sqlx::query_as::<_, (Uuid, Value)>(
-                "SELECT id, result FROM beat_analyses WHERE separation_job_id=$1 AND input_stem='mix' AND status='SUCCEEDED' ORDER BY created_at DESC LIMIT 1",
-            )
-            .bind(job_id)
-            .fetch_optional(&self.db)
-            .await
-            .map_err(|error| format!("read existing mix-first Beat This result: {error}"))?
-            .ok_or("mix-first Beat This result is missing")?
-        } else {
+        self.emit_named(
+            job_id,
+            "beat_analysis.started",
+            "Analyzing the complete drums stem before finalizing the shared arrangement timeline",
+        )
+        .await;
+        let (analysis_id, detected) = {
             let analysis_id = sqlx::query_scalar::<_, Uuid>(
                 "INSERT INTO beat_analyses (separation_job_id,status,input_stem,sample_rate,channels,frame_count,model_version) VALUES ($1,'RUNNING','drums',$2,$3,$4,$5) RETURNING id",
             )
@@ -758,14 +687,14 @@ impl JobManager {
             };
             let (analysis, elapsed_ms) = analyzed;
             tracing::info!(job_id = %job_id, stage = "BEAT_ANALYSIS", elapsed_ms, wall_ms = analysis_started.elapsed().as_millis(), stage_ms = %analysis["analysis_metadata"]["stages_ms"], "Beat This analysis completed");
-            if self.cancel_finalization_if_requested(job_id).await {
-                return Ok(false);
+            if let Err(error) = sqlx::query("UPDATE beat_analyses SET status='SUCCEEDED',result=$2,error_message=NULL,finished_at=now(),updated_at=now() WHERE id=$1")
+                .bind(analysis_id).bind(&analysis).execute(&self.db).await {
+                return Err(format!("persist whole-song drum analysis result: {error}"));
             }
-            self.stage_progress(
+            self.emit_named(
                 job_id,
-                "BEAT_ANALYSIS",
-                99.1,
-                "Beat This analysis completed".into(),
+                "beat_analysis.completed",
+                "Whole-song drum analysis completed; deriving the shared stem timeline",
             )
             .await;
             (analysis_id, analysis)
@@ -781,6 +710,26 @@ impl JobManager {
             .and_then(|value| u8::try_from(value).ok())
             .filter(|value| (2..=12).contains(value))
             .unwrap_or(4);
+        let detected_input = detected
+            .get("input_stem")
+            .and_then(Value::as_str)
+            .unwrap_or("drums");
+        if detected_input != "drums" {
+            return Err(format!(
+                "DubPad requires whole-song drum analysis before arrangement publication; got {detected_input}"
+            ));
+        }
+        let downbeats = detected
+            .get("downbeats")
+            .and_then(Value::as_array)
+            .filter(|events| !events.is_empty())
+            .ok_or("whole-song drum analysis returned no downbeats; arrangement publication refused")?;
+        if downbeats.iter().any(|event| {
+            event.get("sample_position").and_then(Value::as_u64).is_none()
+                || event.get("time_seconds").and_then(Value::as_f64).is_none()
+        }) {
+            return Err("whole-song drum analysis returned invalid frame timestamps".into());
+        }
         let beat_grid = build_beat_grid(
             job_id,
             project_id,
@@ -988,6 +937,7 @@ pub(crate) fn build_beat_grid(
         is_downbeat: bool,
         sample_rate: u32,
         frames: u64,
+        previous_sample: &mut Option<u64>,
     ) -> Result<Value, String> {
         let time = event
             .get("time_seconds")
@@ -1004,6 +954,14 @@ pub(crate) fn build_beat_grid(
                 "detector event {index} is outside the original frame timeline or has inconsistent sample mapping"
             ));
         }
+        if let Some(previous) = *previous_sample
+            && sample <= previous
+        {
+            return Err(format!(
+                "detector event {index} is not strictly increasing on the original frame timeline"
+            ));
+        }
+        *previous_sample = Some(sample);
         let mut mapped = serde_json::Map::new();
         mapped.insert("timeSeconds".into(), json!(time));
         mapped.insert("samplePosition".into(), json!(sample));
@@ -1015,21 +973,23 @@ pub(crate) fn build_beat_grid(
         Ok(Value::Object(mapped))
     }
 
+    let mut previous_beat_sample = None;
     let beats = detected
         .get("beats")
         .and_then(Value::as_array)
         .ok_or("Beat This result has no beat event array")?
         .iter()
         .enumerate()
-        .map(|(index, event)| map_event(event, index, false, sample_rate, frames))
+        .map(|(index, event)| map_event(event, index, false, sample_rate, frames, &mut previous_beat_sample))
         .collect::<Result<Vec<_>, _>>()?;
+    let mut previous_downbeat_sample = None;
     let downbeats = detected
         .get("downbeats")
         .and_then(Value::as_array)
         .ok_or("Beat This result has no downbeat event array")?
         .iter()
         .enumerate()
-        .map(|(index, event)| map_event(event, index, true, sample_rate, frames))
+        .map(|(index, event)| map_event(event, index, true, sample_rate, frames, &mut previous_downbeat_sample))
         .collect::<Result<Vec<_>, _>>()?;
     let mut stems = serde_json::Map::new();
     for stem in ["drums", "bass", "other", "vocals"] {
@@ -1127,6 +1087,31 @@ mod dispatch_tests {
         let encoded = serde_json::to_string(&grid).unwrap();
         let decoded: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, grid);
+    }
+
+    #[test]
+    fn beat_grid_rejects_non_monotonic_or_duplicate_source_frame_events() {
+        let unsorted_beats = serde_json::json!({
+            "beats": [
+                {"time_seconds": 0.5, "sample_position": 24_000},
+                {"time_seconds": 0.25, "sample_position": 12_000}
+            ],
+            "downbeats": []
+        });
+        assert!(build_beat_grid(
+            Uuid::new_v4(), Uuid::new_v4(), 48_000, 2, 96_000, 4, &unsorted_beats
+        ).is_err());
+
+        let duplicate_downbeats = serde_json::json!({
+            "beats": [],
+            "downbeats": [
+                {"time_seconds": 0.25, "sample_position": 12_000},
+                {"time_seconds": 0.25, "sample_position": 12_000}
+            ]
+        });
+        assert!(build_beat_grid(
+            Uuid::new_v4(), Uuid::new_v4(), 48_000, 2, 96_000, 4, &duplicate_downbeats
+        ).is_err());
     }
 
     #[test]
