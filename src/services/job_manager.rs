@@ -989,7 +989,7 @@ pub(crate) fn build_beat_grid(
             .and_then(Value::as_u64)
             .ok_or_else(|| format!("detector event {index} has no frame sample position"))?;
         let expected_sample = (time * f64::from(sample_rate)).round() as u64;
-        if sample != expected_sample || sample > frames {
+        if sample != expected_sample || sample >= frames {
             return Err(format!(
                 "detector event {index} is outside the original frame timeline or has inconsistent sample mapping"
             ));
@@ -1206,6 +1206,23 @@ mod dispatch_tests {
                 96_000,
                 4,
                 &detected
+            )
+            .is_err()
+        );
+
+        let event_at_exclusive_end = serde_json::json!({
+            "beats": [{"time_seconds": 2.0, "sample_position": 96_000}],
+            "downbeats": []
+        });
+        assert!(
+            build_beat_grid(
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                48_000,
+                2,
+                96_000,
+                4,
+                &event_at_exclusive_end
             )
             .is_err()
         );
