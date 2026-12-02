@@ -689,13 +689,13 @@ impl JobManager {
             .unwrap_or("drums_first");
         let (analysis_id, detected) = if strategy == "mix_first" {
             sqlx::query_as::<_, (Uuid, Value)>(
-                "SELECT id, result FROM beat_analyses WHERE separation_job_id=$1 AND input_stem='mix' AND status='SUCCEEDED' ORDER BY created_at DESC LIMIT 1",
+                "SELECT id, result FROM beat_analyses WHERE separation_job_id=$1 AND input_stem='drums' AND status='SUCCEEDED' ORDER BY created_at DESC LIMIT 1",
             )
             .bind(job_id)
             .fetch_optional(&self.db)
             .await
             .map_err(|error| format!("read existing mix-first Beat This result: {error}"))?
-            .ok_or("mix-first Beat This result is missing")?
+            .ok_or("whole-song drums Beat This result is missing")?
         } else {
             let analysis_id = sqlx::query_scalar::<_, Uuid>(
                 "INSERT INTO beat_analyses (separation_job_id,status,input_stem,sample_rate,channels,frame_count,model_version) VALUES ($1,'RUNNING','drums',$2,$3,$4,$5) RETURNING id",
