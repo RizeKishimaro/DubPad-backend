@@ -160,21 +160,21 @@ pub async fn create_beat_analysis(
     let model_version = state.config.beat_this_model_version.clone();
     let channels = channels as u16;
     tokio::spawn(async move {
-        execute_analysis(
+        execute_analysis(AnalysisTask {
             db,
-            analysis.id,
+            analysis_id: analysis.id,
             job_id,
-            path,
-            sample_rate as u32,
+            audio_path: path,
+            sample_rate: sample_rate as u32,
             channels,
-            frame_count as u64,
+            frame_count: frame_count as u64,
             project_id,
             beats_per_bar,
             mel_model,
             beat_model,
             model_version,
             audio_lease,
-        )
+        })
         .await;
     });
     Ok((StatusCode::ACCEPTED, Json(analysis)))
@@ -224,7 +224,7 @@ fn parse_uuid(value: &str) -> Result<Uuid, AppError> {
     Uuid::parse_str(value).map_err(|_| AppError::BadRequest("job_id must be a UUID".into()))
 }
 
-async fn execute_analysis(
+struct AnalysisTask {
     db: PgPool,
     analysis_id: Uuid,
     job_id: Uuid,
@@ -238,7 +238,24 @@ async fn execute_analysis(
     beat_model: PathBuf,
     model_version: Option<String>,
     audio_lease: storage::AudioFileLease,
-) {
+}
+
+async fn execute_analysis(task: AnalysisTask) {
+    let AnalysisTask {
+        db,
+        analysis_id,
+        job_id,
+        audio_path,
+        sample_rate,
+        channels,
+        frame_count,
+        project_id,
+        beats_per_bar,
+        mel_model,
+        beat_model,
+        model_version,
+        audio_lease,
+    } = task;
     let _audio_lease = audio_lease;
     let Ok(_permit) = BEAT_ANALYSIS_LIMIT.acquire().await else {
         return;
@@ -252,16 +269,16 @@ async fn execute_analysis(
 
     let inference_started = Instant::now();
     let work = tokio::task::spawn_blocking(move || {
-        analyze_wav(
-            &audio_path,
+        analyze_wav(BeatAnalysisInput {
+            path: &audio_path,
             sample_rate,
             channels,
             frame_count,
-            "drums",
-            &mel_model,
-            &beat_model,
+            input_stem: "drums",
+            mel_model: &mel_model,
+            beat_model: &beat_model,
             model_version,
-        )
+        })
     })
     .await;
 
@@ -300,16 +317,28 @@ async fn execute_analysis(
     }
 }
 
-pub(crate) fn analyze_wav(
-    path: &std::path::Path,
+struct BeatAnalysisInput<'a> {
+    path: &'a std::path::Path,
     sample_rate: u32,
     channels: u16,
     frame_count: u64,
-    input_stem: &str,
-    mel_model: &std::path::Path,
-    beat_model: &std::path::Path,
+    input_stem: &'a str,
+    mel_model: &'a std::path::Path,
+    beat_model: &'a std::path::Path,
     model_version: Option<String>,
-) -> Result<(Value, u128), String> {
+}
+
+fn analyze_wav(input: BeatAnalysisInput<'_>) -> Result<(Value, u128), String> {
+    let BeatAnalysisInput {
+        path,
+        sample_rate,
+        channels,
+        frame_count,
+        input_stem,
+        mel_model,
+        beat_model,
+        model_version,
+    } = input;
     if !mel_model.is_file() || !beat_model.is_file() {
         return Err(format!(
             "Beat This! model files are unavailable (mel: {}, beat: {})",
@@ -540,7 +569,7 @@ fn median_bpm(beats: &[f64]) -> Option<f64> {
     }
     intervals.sort_by(f64::total_cmp);
     let middle = intervals.len() / 2;
-    let interval = if intervals.len() % 2 == 0 {
+    let interval = if intervals.len().is_multiple_of(2) {
         (intervals[middle - 1] + intervals[middle]) * 0.5
     } else {
         intervals[middle]
@@ -564,13 +593,13 @@ fn count_beats_from_downbeats(beats: &[f64], downbeats: &[f64]) -> Vec<Option<u3
         .collect();
     let mut result = vec![None; beats.len()];
     let mut count: Option<u32> = None;
-    for index in 0..beats.len() {
+    for (index, beat_count) in result.iter_mut().enumerate() {
         if reset_indices.contains(&index) {
             count = Some(1);
         } else if let Some(previous) = count {
             count = Some(previous.saturating_add(1));
         }
-        result[index] = count;
+        *beat_count = count;
     }
     result
 }
@@ -650,16 +679,18 @@ mod tests {
         let spec = reader.spec();
         let frames = u64::from(reader.duration());
         drop(reader);
-        let (result, elapsed_ms) = super::analyze_wav(
-            &path,
-            spec.sample_rate,
-            spec.channels,
-            frames,
-            "benchmark",
-            &std::path::PathBuf::from(std::env::var("BEAT_THIS_MEL_MODEL").unwrap()),
-            &std::path::PathBuf::from(std::env::var("BEAT_THIS_MODEL").unwrap()),
-            Some("1.1.0".into()),
-        )
+        let mel_model = std::path::PathBuf::from(std::env::var("BEAT_THIS_MEL_MODEL").unwrap());
+        let beat_model = std::path::PathBuf::from(std::env::var("BEAT_THIS_MODEL").unwrap());
+        let (result, elapsed_ms) = super::analyze_wav(super::BeatAnalysisInput {
+            path: &path,
+            sample_rate: spec.sample_rate,
+            channels: spec.channels,
+            frame_count: frames,
+            input_stem: "benchmark",
+            mel_model: &mel_model,
+            beat_model: &beat_model,
+            model_version: Some("1.1.0".into()),
+        })
         .unwrap();
         println!(
             "elapsed_ms={elapsed_ms} stages_ms={} beat_count={} downbeat_count={}",

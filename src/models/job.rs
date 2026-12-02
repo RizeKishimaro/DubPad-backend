@@ -4,6 +4,7 @@ use serde_json::Value;
 use sqlx::FromRow;
 use uuid::Uuid;
 
+#[cfg(test)]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum JobStatus {
@@ -14,6 +15,7 @@ pub enum JobStatus {
     Cancelled,
 }
 
+#[cfg(test)]
 impl JobStatus {
     pub fn can_cancel(&self) -> bool {
         matches!(self, Self::Queued | Self::Running)

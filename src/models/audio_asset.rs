@@ -9,8 +9,6 @@ pub struct AudioAsset {
     pub project_id: Uuid,
     pub original_filename: String,
     pub content_type: String,
-    #[serde(skip_serializing)]
-    pub stored_path: String,
     pub file_size_bytes: i64,
     pub sample_rate: i32,
     pub channels: i16,
@@ -48,6 +46,8 @@ impl AudioMetadata {
 }
 
 /// All timing is authoritative in integer source samples. Seconds are derived.
+/// Reserved source-frame range contract for section scheduling and manifest persistence.
+#[allow(dead_code)]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct SampleRange {
     pub start_sample: u64,
@@ -58,6 +58,7 @@ pub struct SampleRange {
     pub trim_end_sample: u64,
 }
 
+#[allow(dead_code)]
 impl SampleRange {
     pub fn validate(&self, source_frames: u64) -> Result<(), &'static str> {
         if self.start_sample >= self.end_sample || self.end_sample > source_frames {
@@ -79,6 +80,7 @@ impl SampleRange {
     }
 }
 
+#[allow(dead_code)]
 pub fn sample_to_seconds(sample: u64, sample_rate: u32) -> Result<f64, &'static str> {
     if sample_rate == 0 {
         return Err("sample_rate must be positive");
@@ -158,12 +160,16 @@ mod tests {
     }
 }
 
+/// Reserved timing-manifest contract for persisted section outputs.
+#[allow(dead_code)]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct OutputTiming {
     pub output_sample_rate: u32,
     pub output_frame_count: u64,
 }
 
+/// Reserved timing-manifest contract for persisted section outputs.
+#[allow(dead_code)]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct StemSourceMapping {
     pub stem: String,
@@ -176,6 +182,8 @@ pub struct StemSourceMapping {
     pub measured_processing_offset_samples: Option<i64>,
 }
 
+/// Reserved timing-manifest contract for persisted section outputs.
+#[allow(dead_code)]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct InferenceTimingManifest {
     pub original_sample_rate: u32,

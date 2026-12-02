@@ -358,7 +358,22 @@ impl JobManager {
                             self.progress(job.id,message.progress.unwrap_or(0.0)).await;
                         }
                         "stem.completed" if message.job_id == Some(job.id) => {
-                            tracing::info!(job_id = %job.id, stem = message.stem.as_deref().unwrap_or("unknown"), "worker finished a staging stem; project asset is not published until final transaction commits");
+                            let stem_name = message.stem.as_deref().unwrap_or("unknown").to_owned();
+                            let _ = self.events.send(JobEvent {
+                                event: "stem.completed".into(),
+                                stage: Some("STEM_SEPARATION".into()),
+                                stem: message.stem,
+                                stem_metadata: message.stem_metadata,
+                                chunk: None,
+                                analysis: None,
+                                job_id: job.id,
+                                status: "RUNNING".into(),
+                                progress: job.progress,
+                                message: Some(format!(
+                                    "{stem_name} stem is ready in the staging area; final publication is pending"
+                                )),
+                            });
+                            tracing::info!(job_id = %job.id, stem = %stem_name, "worker finished a staging stem; project asset is not published until final transaction commits");
                         }
                         "cancelled" if message.job_id == Some(job.id) && message.acknowledged == Some(true) =>{
                             self.cancel_acknowledged(job.id).await;
@@ -374,10 +389,10 @@ impl JobManager {
                             } else {
                                 tracing::info!(job_id = %job.id, elapsed_ms = finalization_started.elapsed().as_millis(), "post-HTDemucs finalization returned");
                                 if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM processing_jobs WHERE id=$1 AND status='SUCCEEDED')")
-                                    .bind(job.id).fetch_one(&self.db).await.unwrap_or(false) {
-                                    if let Err(error) = tokio::fs::remove_dir_all(&stage).await {
-                                        tracing::warn!(job_id = %job.id, path = %stage.display(), %error, "could not remove completed attempt staging directory");
-                                    }
+                                    .bind(job.id).fetch_one(&self.db).await.unwrap_or(false)
+                                    && let Err(error) = tokio::fs::remove_dir_all(&stage).await
+                                {
+                                    tracing::warn!(job_id = %job.id, path = %stage.display(), %error, "could not remove completed attempt staging directory");
                                 }
                             }
                             return Ok(());
