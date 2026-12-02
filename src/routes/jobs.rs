@@ -30,16 +30,6 @@ pub async fn create_job(
     if input.job_type != "separate" {
         return Err(AppError::BadRequest("job_type must be 'separate'".into()));
     }
-    if !["mix_first", "drums_first"].contains(&input.analysis_strategy.as_str()) {
-        return Err(AppError::BadRequest(
-            "analysis_strategy must be 'mix_first' or 'drums_first'".into(),
-        ));
-    }
-    if !(2..=12).contains(&input.beats_per_bar) {
-        return Err(AppError::BadRequest(
-            "beats_per_bar must be between 2 and 12".into(),
-        ));
-    }
     let asset = sqlx::query_as::<_, (Uuid, i32, i16, i64)>(
         "SELECT project_id, sample_rate, channels, frame_count FROM audio_assets WHERE id = $1",
     )
@@ -81,8 +71,6 @@ pub async fn create_job(
         "timing_authority": "integer_sample_positions",
         "inference_executor": "persistent_htdemucs_worker",
         "source_mapping_policy": "whole_input_identity_sample_range"
-        ,"analysis_strategy": input.analysis_strategy
-        ,"quantization": {"unit": "bar", "beats_per_bar": input.beats_per_bar}
     });
     let ttl = ChronoDuration::from_std(state.config.audio_job_ttl)
         .map_err(|_| AppError::Internal("audio TTL exceeds supported range".into()))?;
