@@ -1,21 +1,20 @@
 
 # DubPad Backend
 
-The DubPad backend is a Rust API service for audio separation and beat/downbeat analysis.
+The DubPad backend is a Rust API service for audio separation and project asset delivery.
 
-It accepts audio uploads, runs a persistent HTDemucs worker, analyzes beats and downbeats using madmom-infer, and stores complete synchronized audio stems and analysis metadata.
+It accepts audio uploads, runs a persistent HTDemucs worker, and stores complete synchronized audio stems and source metadata. Beat and downbeat detection runs in the browser after separation completes.
 
 The backend uses:
 
-- **Rust** — API, job orchestration, storage, and beat analysis.
+- **Rust** — API, job orchestration, and storage.
 - **Axum** — HTTP API and WebSocket communication.
-- **PostgreSQL** — Persistent projects, jobs, and analysis metadata.
+- **PostgreSQL** — Persistent projects and separation jobs; legacy analysis records are retained for compatibility.
 - **Python** — Persistent HTDemucs inference worker.
 - **PyTorch / Demucs** — Audio stem separation.
-- **madmom-infer** — Local beat and downbeat detection through an isolated Python adapter.
 - **Filesystem storage** — Original audio and generated WAV stems.
 
-The frontend performs section slicing locally using the original sample coordinates and saved beat-grid information. The backend stores complete audio files rather than generating chunk files.
+The frontend analyzes the original decoded audio and performs section slicing locally using source-frame coordinates. The backend stores complete stems and provides frame-aligned transfer segments; it does not detect beats or downbeats.
 
 ---
 
@@ -62,9 +61,8 @@ The installer automatically:
 3. Reuses a compatible environment or creates a managed environment.
 4. Installs the pinned Python dependencies when necessary.
 5. Downloads and prepares the HTDemucs model.
-6. Provisions the pinned madmom-infer Python runtime; its verified model checkpoints are fetched into the package cache on first analysis.
-7. Verifies the required worker and model files.
-8. Starts the Demucs worker in offline mode to verify successful initialization.
+6. Verifies the required worker and model files.
+7. Starts the Demucs worker in offline mode to verify successful initialization.
 
 Existing unmanaged Python environments are not modified.
 
@@ -130,10 +128,6 @@ Environment variables are loaded by the backend configuration.
 | `DEMUCS_ALLOW_CPU_FALLBACK` | `false` | Allow CPU fallback when automatic CUDA selection fails |
 | `DEMUCS_STARTUP_TIMEOUT_SECS` | `600` | Worker model startup timeout |
 | `DEMUCS_CANCEL_TIMEOUT_SECS` | `60` | Cancellation acknowledgement timeout |
-| `MADMOM_PYTHON` | Auto-detected | Optional compatible Python interpreter override |
-| `MADMOM_RUNTIME_DIR` | `data/runtime/madmom` | Isolated runtime for madmom-infer when no compatible interpreter is available |
-| `MADMOM_WORKER_SCRIPT` | `worker/madmom_analysis_worker.py` | Persistent inference adapter |
-| `MADMOM_BEATS_PER_BAR` | `3,4` | DBN meter hypotheses; comma-separated values 2–12, e.g. `2,3,4,5,6,7,8,9,10,11,12` for broad meter support |
 | `CORS_ALLOW_ORIGINS` | `http://localhost:5173` | Comma-separated allowed browser origins |
 | `RUST_LOG` | `soniclab_backend=info,tower_http=info` | Tracing filter |
 
@@ -190,14 +184,6 @@ After installation, the worker runs with Hugging Face offline mode enabled and b
 
 Model downloads are performed during installation, not during normal worker startup.
 
-### madmom-infer
-
-Beat and downbeat inference runs locally in a persistent Python adapter using the pure NumPy/SciPy backend. DubPad pins `madmom-infer==0.2.0`; it reuses an existing compatible environment or creates an isolated environment at `data/runtime/madmom` without modifying an existing Python environment. The adapter uses the release's `RNNDownBeatProcessor` and `DBNDownBeatTrackingProcessor(fps=100)`. By default, DBN evaluates 3/4 and 4/4 candidates (`MADMOM_BEATS_PER_BAR=3,4`), the library's documented common-meter configuration. Add candidate meters from 2 through 12 as a comma-separated environment value when wider meter coverage is required; broad hypotheses cost substantially more CPU and memory. The exact candidate list is recorded in each analysis result. DBN output contains beat timestamps and beat number within each bar; events numbered 1 are exposed as downbeats. BPM is estimated as the median interval of those decoded beats. The detector does not provide beat confidence, so the API leaves confidence absent.
-
-The pinned release requires mono audio at 44.1 kHz, so the adapter decodes WAV PCM, converts channels to mono, and uses SciPy polyphase resampling only when needed. It returns timestamps in seconds. Rust maps those timestamps to integer frames using the source WAV sample rate. The backend keeps the RNN model and decoder loaded in the resident worker process so model files are not reloaded for each job.
-
-The package code is BSD-2-Clause. The official madmom pretrained downbeat weights (`DOWNBEATS_BLSTM`, eight `.pkl` files) have a separate CC BY-NC-SA 4.0 license and are downloaded at runtime into madmom-infer's cache with SHA-256 verification. The first analysis therefore requires network access; later analysis can use the cached model. These weights are non-commercial unless a separate license is obtained. Do not redistribute them as part of DubPad.
-
 ### Device configuration
 
 On Linux with a supported NVIDIA CUDA installation, the existing PyTorch environment can use CUDA.
@@ -249,7 +235,7 @@ Errors use the following structure:
 | POST | `/api/v1/projects` | Create a project |
 | GET | `/api/v1/projects/:project_id` | Retrieve project metadata |
 | PUT | `/api/v1/projects/:project_id` | Save validated project arrangement and timeline state |
-| GET | `/api/v1/projects/:project_id/analysis` | Retrieve saved beat-grid JSON |
+| GET | `/api/v1/projects/:project_id/analysis` | Retrieve a legacy saved beat grid, if one exists |
 | GET | `/api/v1/projects/:project_id/stems/:stem_name` | Stream a persistent WAV stem |
 | GET | `/api/v1/projects/:project_id/audio/:asset_id` | Stream original project audio (Range supported) |
 | GET | `/api/v1/projects/:project_id/segments` | Retrieve segment manifest, including progressive readiness |
@@ -285,75 +271,19 @@ Audio upload uses multipart form data:
 | GET | `/api/v1/jobs/:job_id/stems` | List generated stems |
 | GET | `/api/v1/jobs/:job_id/stems/:stem_name` | Stream a generated WAV stem |
 
-Job creation supports:
+Job creation requires the uploaded audio asset:
 
 ```json
 {
-  "analysis_strategy": "drums_first",
-  "beats_per_bar": 4
+  "audio_asset_id": "asset-uuid",
+  "job_type": "separate"
 }
 ```
-
-Supported analysis strategies:
-
-- `mix_first`
-- `drums_first`
-
-### Beat analysis
-
-| Method | Endpoint | Description |
-|---|---|---|
-| POST | `/api/v1/jobs/:job_id/beat-analysis` | Queue madmom-infer analysis against the drums stem or original mix |
-| GET | `/api/v1/jobs/:job_id/beat-analysis` | Retrieve the latest analysis status and result |
-| GET | `/api/v1/jobs/:job_id/beat-analyses` | Retrieve analysis history for comparing mix and drums results |
-| GET | `/api/v1/jobs/:job_id/analysis` | Retrieve complete saved beat-grid JSON |
-
-Beat analysis is a separate job from HTDemucs separation.
-
-It does not enter or modify the Demucs queue. After separation succeeds, callers can choose the analysis source:
-
-```http
-POST /api/v1/jobs/:job_id/beat-analysis
-POST /api/v1/jobs/:job_id/beat-analysis?input_stem=drums
-POST /api/v1/jobs/:job_id/beat-analysis?input_stem=mix
-```
-
-The default source is `drums`. Use `input_stem=mix` to re-analyze the preserved original audio. This makes it possible to compare the original-mix and drums-stem detector outputs without rerunning HTDemucs. Each request creates a separate analysis record. The singular GET endpoint returns the most recently created record; the plural `/beat-analyses` endpoint returns the full history so the frontend can compare mix and drums results.
-
-The detector instance is cached and reused. WAV decoding and CPU inference run in a blocking worker thread.
-
-The service records model loading, WAV validation, decoding, mel processing, beat inference, peak decoding, and total execution timings. Analysis holds a project audio lease while reading the source so expired-project cleanup cannot remove it mid-inference. In-flight process-local analyses are marked failed during API startup recovery rather than remaining stuck in `RUNNING` after a restart.
 
 ---
 
 ## Audio Processing Pipeline
 
-The backend supports two analysis strategies.
-
-### Mix-first
-
-```text
-Original Audio
-      |
-      v
-madmom-infer Analysis
-      |
-      v
-HTDemucs Separation
-      |
-      v
-Complete Stem Storage
-      |
-      v
-Saved Beat Grid
-```
-
-Mix-first analyzes the uploaded input before separation.
-
-Currently, mix-first requires an input WAV readable by `hound`. Compressed audio formats should use drums-first until a Rust decoder is added.
-
-### Drums-first
-
 ```text
 Original Audio
       |
@@ -361,16 +291,11 @@ Original Audio
 HTDemucs Separation
       |
       v
-Drums Stem
+Completed Stems and Source Metadata
       |
       v
-madmom-infer Analysis
-      |
-      v
-Saved Beat Grid
+Browser Beat/Downbeat Analysis
 ```
-
-Drums-first performs analysis against the completed drums stem.
 
 ### Stem output
 
@@ -394,8 +319,7 @@ PostgreSQL stores:
 - Project metadata
 - Job metadata
 - Stem storage keys
-- Versioned beat-grid JSON
-- Beat analysis records
+- Project arrangement metadata, including browser-generated beat-grid edits
 
 Audio data is stored on disk rather than in PostgreSQL.
 
@@ -541,29 +465,13 @@ Implementations must preserve the frontend's overlap/core-region trimming behavi
 
 Do not independently round stem boundaries, silently stretch audio, or invent processing offsets.
 
-### Beat-grid timestamps
-
-The complete detector result is mapped into a versioned beat grid.
-
-- Beat timestamps remain on the original song timeline.
-- Sample positions are frame indices at the original sample rate.
-- `sample_position` is calculated using `round(time_seconds * original_sample_rate)`.
-- BPM is derived from detected beat intervals.
-- `beat_number_in_bar` resets at detected downbeats.
-
-The detector does not provide a reliable time signature or confidence value, so these fields are omitted.
+Beat and downbeat markers are generated by the frontend's client-side analysis worker. New separation jobs do not wait for or persist backend detector results. The project analysis endpoint only serves legacy results saved by earlier versions.
 
 ---
 
 ## Frontend Integration
 
-The frontend can request either mix-first or drums-first separation.
-
-After successful processing, it can retrieve:
-
-1. Project metadata
-2. Saved beat-grid analysis
-3. Original audio
+The frontend requests a separation job and receives the completed stem manifest and source audio metadata. It then analyzes the original decoded audio locally in a Web Worker; downbeat detection is not part of the backend job lifecycle.
 4. Drums WAV
 5. Bass WAV
 6. Other WAV
@@ -618,5 +526,3 @@ cargo build --release --bin dubpad-api --bin dubpad-setup
 ## Licensing and Model Distribution
 
 The Rust backend and its dependencies are subject to their respective licenses.
-
-The madmom-infer source code is BSD-2-Clause. Its pretrained downbeat weights are separately licensed CC BY-NC-SA 4.0 and are downloaded at first inference into a local cache. The installer does not bundle or redistribute those weights. Commercial deployments require the appropriate upstream model license.

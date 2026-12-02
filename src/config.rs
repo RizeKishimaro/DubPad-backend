@@ -21,8 +21,6 @@ pub struct Config {
     pub demucs_worker_script: PathBuf,
     pub demucs_cancel_timeout: Duration,
     pub demucs_startup_timeout: Duration,
-    pub madmom_python: PathBuf,
-    pub madmom_worker_script: PathBuf,
     pub audio_job_ttl: Duration,
     pub project_ttl: Duration,
 }
@@ -77,14 +75,6 @@ impl Config {
                 .unwrap_or_else(|| PathBuf::from("worker/demucs_worker.py")),
             &application_root,
         );
-        let madmom_python = resolve_madmom_python(&application_root, &demucs_python)?;
-        let madmom_worker_script = resolve_app_path(
-            env::var_os("MADMOM_WORKER_SCRIPT")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("worker/madmom_analysis_worker.py")),
-            &application_root,
-        );
-
         Ok(Self {
             address,
             database_url,
@@ -107,8 +97,6 @@ impl Config {
                 "DEMUCS_STARTUP_TIMEOUT_SECS",
                 600_u64,
             )?),
-            madmom_python,
-            madmom_worker_script,
             audio_job_ttl: Duration::from_secs(audio_job_ttl_secs),
             project_ttl: Duration::from_secs(project_ttl_secs),
         })
@@ -200,53 +188,6 @@ fn resolve_demucs_python(application_root: &Path) -> Result<PathBuf, String> {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
     tracing::info!(python, action, report, "Demucs Python runtime configured");
-    Ok(PathBuf::from(python))
-}
-
-fn resolve_madmom_python(application_root: &Path, demucs_python: &Path) -> Result<PathBuf, String> {
-    let setup_script = application_root.join("scripts/setup_madmom_runtime.py");
-    let bootstrap_python = env::var_os("MADMOM_PYTHON")
-        .map(PathBuf::from)
-        .filter(|path| path.is_file())
-        .or_else(|| demucs_python.is_file().then(|| demucs_python.to_owned()))
-        .or_else(|| ["python3", "python"].into_iter().find_map(find_on_path))
-        .ok_or_else(|| "Python 3 is required to provision the madmom-infer runtime".to_string())?;
-    let output = Command::new(&bootstrap_python)
-        .arg(&setup_script)
-        .arg("--ensure")
-        .arg("--json")
-        .arg("--app-root")
-        .arg(application_root)
-        .arg("--candidate-python")
-        .arg(demucs_python)
-        .current_dir(application_root)
-        .output()
-        .map_err(|error| format!("Could not run madmom-infer runtime setup: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "madmom-infer Python setup failed: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    let result: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .map_err(|error| format!("madmom-infer setup returned invalid JSON: {error}"))?;
-    let python = result
-        .get("python")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "madmom-infer setup response omitted selected Python".to_string())?;
-    tracing::info!(
-        python,
-        action = result
-            .get("action")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("resolved"),
-        report = result
-            .get("report")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default(),
-        "madmom-infer Python runtime configured"
-    );
     Ok(PathBuf::from(python))
 }
 

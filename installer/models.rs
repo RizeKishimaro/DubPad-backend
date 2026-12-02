@@ -54,8 +54,6 @@ pub async fn setup_with_python(_root: &Path, python: &Path) -> Result<()> {
         bail!("Demucs Python interpreter not found: {}", python.display());
     }
     download_htdemucs(python)?;
-    println!(
-        "\nHTDemucs model is ready. Beat analysis checkpoints are managed and verified by madmom-infer in its runtime cache."
-    );
+    println!("\nHTDemucs model is ready.");
     Ok(())
 }

@@ -32,27 +32,41 @@ pub fn segment_id(job_id: Uuid, index: usize) -> String {
     format!("{}-segment-{index:06}", job_id.simple())
 }
 
-/// Use actual detected downbeat frame positions. Zero and the exact final
-/// frame are structural endpoints, not inferred musical markers.
+/// Compatibility helper for callers that have a decoded beat-grid document.
 pub fn ranges_from_beat_grid(grid: &Value, frames: u64, max_frames: u64) -> Vec<SegmentRange> {
+    let boundaries = grid
+        .pointer("/analysis/downbeats")
+        .and_then(Value::as_array)
+        .map(|downbeats| {
+            downbeats
+                .iter()
+                .filter_map(|beat| beat.get("samplePosition").and_then(Value::as_u64))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    ranges_from_boundaries(&boundaries, frames, max_frames)
+}
+
+/// Split a source-frame timeline at explicit boundaries and at a duration cap.
+/// An empty boundary list produces fixed maximum-size transfer segments.
+pub fn ranges_from_boundaries(
+    source_boundaries: &[u64],
+    frames: u64,
+    max_frames: u64,
+) -> Vec<SegmentRange> {
     if frames == 0 || max_frames == 0 {
         return Vec::new();
     }
     let mut boundaries = vec![0, frames];
-    if let Some(downbeats) = grid
-        .pointer("/analysis/downbeats")
-        .and_then(Value::as_array)
-    {
-        boundaries.extend(
-            downbeats
-                .iter()
-                .filter_map(|beat| beat.get("samplePosition").and_then(Value::as_u64))
-                .filter(|sample| *sample > 0 && *sample < frames),
-        );
-    }
+    boundaries.extend(
+        source_boundaries
+            .iter()
+            .copied()
+            .filter(|sample| *sample > 0 && *sample < frames),
+    );
     boundaries.sort_unstable();
     boundaries.dedup();
-    let musical_ranges = boundaries
+    let source_ranges = boundaries
         .windows(2)
         .filter_map(|pair| {
             (pair[0] < pair[1]).then_some(SegmentRange {
@@ -62,11 +76,10 @@ pub fn ranges_from_beat_grid(grid: &Value, frames: u64, max_frames: u64) -> Vec<
         })
         .collect::<Vec<_>>();
 
-    // Keep detected downbeats as boundaries, then subdivide any longer
-    // musical interval. A low tempo or a sparse/irregular grid can therefore
-    // never create a segment beyond the hard duration cap.
+    // Preserve each supplied source boundary and subdivide longer ranges so
+    // no transfer segment exceeds the hard duration cap.
     let mut bounded = Vec::new();
-    for range in musical_ranges {
+    for range in source_ranges {
         let mut start = range.start_sample;
         while start < range.end_sample {
             let end = start.saturating_add(max_frames).min(range.end_sample);

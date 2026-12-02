@@ -45,9 +45,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     sqlx::migrate!("./migrations").run(&pool).await?;
 
-    // Beat-analysis tasks are currently process-local. Mark any in-flight
-    // analysis as failed after a restart instead of leaving it RUNNING forever.
-    // The owning separation job has its own recovery/requeue path below.
+    // Mark any legacy in-flight beat-analysis rows left by older versions as
+    // failed after a restart. Current separation jobs no longer create them.
     let interrupted_beat_analyses = sqlx::query(
         "UPDATE beat_analyses SET status='FAILED', error_message='analysis interrupted by server restart', finished_at=COALESCE(finished_at, now()), updated_at=now() WHERE status='RUNNING'",
     )

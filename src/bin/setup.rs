@@ -40,8 +40,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Runtime => {
-            let runtime = installer::runtime::setup(&root)?;
-            installer::madmom_runtime::setup(&root, Some(std::path::Path::new(&runtime.python)))?;
+            installer::runtime::setup(&root)?;
         }
         Commands::Models => {
             installer::models::setup(&root).await?;

@@ -353,115 +353,6 @@ impl JobManager {
             .await;
             return Ok(());
         }
-        if job
-            .request_metadata
-            .get("analysis_strategy")
-            .and_then(Value::as_str)
-            == Some("mix_first")
-        {
-            let mix_path = std::path::PathBuf::from(&stored_path);
-            let source_metadata = tokio::task::spawn_blocking({
-                let mix_path = mix_path.clone();
-                move || crate::routes::beat_analysis::read_wav_metadata(&mix_path)
-            })
-            .await;
-            let (mix_sample_rate, mix_channels, mix_frame_count) = match source_metadata {
-                Ok(Ok(metadata)) => metadata,
-                Ok(Err(error)) => {
-                    self.fail(job.id, format!("mix-first source metadata failed: {error}"))
-                        .await;
-                    return Ok(());
-                }
-                Err(error) => {
-                    self.fail(job.id, format!("mix-first metadata task failed: {error}"))
-                        .await;
-                    return Ok(());
-                }
-            };
-            self.emit_named(
-                job.id,
-                "beat_analysis.started",
-                "Analyzing original mix before separation",
-            )
-            .await;
-            if let Err(error) = sqlx::query("INSERT INTO beat_analyses (separation_job_id,status,input_stem,sample_rate,channels,frame_count,model_version) VALUES ($1,'RUNNING','mix',$2,$3,$4,$5)")
-                .bind(job.id).bind(mix_sample_rate as i32).bind(mix_channels as i16).bind(mix_frame_count as i64).bind("madmom-infer/0.2.0").execute(&self.db).await {
-                self.fail(job.id, format!("could not create mix analysis state: {error}")).await; return Ok(());
-            }
-            let python = self.config.madmom_python.clone();
-            let worker_script = self.config.madmom_worker_script.clone();
-            let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
-            self.stage_progress(
-                job.id,
-                "BEAT_ANALYSIS",
-                5.0,
-                "Starting madmom-infer analysis of the original mix".into(),
-            )
-            .await;
-            let mut analysis_work = tokio::task::spawn_blocking(move || {
-                crate::routes::beat_analysis::analyze_wav(
-                    &mix_path,
-                    mix_sample_rate,
-                    mix_channels,
-                    mix_frame_count,
-                    "mix",
-                    &python,
-                    &worker_script,
-                    Some(progress_tx),
-                )
-            });
-            let mut progress_open = true;
-            let mix_analysis = loop {
-                tokio::select! {
-                    result = &mut analysis_work => break result,
-                    stage = progress_rx.recv(), if progress_open => {
-                        match stage {
-                            Some(stage) => self.stage_progress(
-                                job.id,
-                                "BEAT_ANALYSIS",
-                                5.0,
-                                madmom_stage_message(&stage).into(),
-                            ).await,
-                            None => progress_open = false,
-                        }
-                    }
-                }
-            };
-            let (analysis, elapsed_ms) = match mix_analysis {
-                Ok(Ok(value)) => value,
-                Ok(Err(error)) => {
-                    let _ = sqlx::query("UPDATE beat_analyses SET status='FAILED',error_message=$2,finished_at=now(),updated_at=now() WHERE separation_job_id=$1 AND input_stem='mix'").bind(job.id).bind(&error).execute(&self.db).await;
-                    self.fail(
-                        job.id,
-                        format!("mix-first madmom-infer analysis failed: {error}"),
-                    )
-                    .await;
-                    return Ok(());
-                }
-                Err(error) => {
-                    let _ = sqlx::query("UPDATE beat_analyses SET status='FAILED',error_message=$2,finished_at=now(),updated_at=now() WHERE separation_job_id=$1 AND input_stem='mix'").bind(job.id).bind(error.to_string()).execute(&self.db).await;
-                    self.fail(
-                        job.id,
-                        format!("mix-first madmom-infer task failed: {error}"),
-                    )
-                    .await;
-                    return Ok(());
-                }
-            };
-            let persist_started = Instant::now();
-            if let Err(error) = sqlx::query("UPDATE beat_analyses SET status='SUCCEEDED',result=$2,error_message=NULL,finished_at=now(),updated_at=now() WHERE separation_job_id=$1 AND input_stem='mix'")
-                .bind(job.id).bind(&analysis).execute(&self.db).await {
-                self.fail(job.id, format!("could not persist mix analysis: {error}")).await; return Ok(());
-            }
-            tracing::info!(job_id = %job.id, db_persist_ms = persist_started.elapsed().as_millis(), "mix-first beat analysis persisted");
-            self.stage_progress(
-                job.id,
-                "BEAT_ANALYSIS",
-                20.0,
-                format!("Original mix beat analysis completed ({elapsed_ms} ms)"),
-            )
-            .await;
-        }
         self.stage_progress(
             job.id,
             "STEM_SEPARATION",
@@ -504,66 +395,11 @@ impl JobManager {
                             self.progress(job.id,message.progress.unwrap_or(0.0)).await;
                         }
                         "stem.completed" if message.job_id == Some(job.id) => {
-                            let stem = message.stem.as_deref().unwrap_or("");
-                            if !["drums", "bass", "other", "vocals"].contains(&stem) {
-                                tracing::warn!(job_id = %job.id, stem, "ignored worker stem with unsupported name");
-                                continue;
-                            }
-                            let Some(metadata) = message.stem_metadata.as_ref() else {
-                                tracing::warn!(job_id = %job.id, stem, "ignored completed stem without metadata");
-                                continue;
-                            };
-                            let sample_rate = metadata.get("sample_rate").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
-                            let channels = metadata.get("channels").and_then(Value::as_u64).and_then(|v| u16::try_from(v).ok());
-                            let frame_count = metadata.get("frame_count").and_then(Value::as_u64);
-                            let (Some(sample_rate), Some(channels), Some(frame_count)) = (sample_rate, channels, frame_count) else {
-                                tracing::warn!(job_id = %job.id, stem, "ignored completed stem with invalid audio metadata");
-                                continue;
-                            };
-                            if !(8_000..=384_000).contains(&sample_rate) || !(1..=2).contains(&channels) || frame_count == 0 {
-                                tracing::warn!(job_id = %job.id, stem, "ignored completed stem with out-of-range audio metadata");
-                                continue;
-                            }
-                            let source = stage.join(format!("{stem}.wav"));
-                            let file_size = match crate::services::project_storage::validate_stem_wav(&source, sample_rate, channels, frame_count) {
-                                Ok(size) => size,
-                                Err(error) => {
-                                    tracing::warn!(job_id = %job.id, stem, %error, "worker stem failed WAV validation");
-                                    continue;
-                                }
-                            };
-                            let partial_root = crate::services::storage::jobs_root(&self.config.upload_dir)
-                                .join(job.id.to_string())
-                                .join("partial");
-                            let destination = partial_root.join(format!("{stem}.wav"));
-                            if let Err(error) = crate::services::project_storage::atomic_copy_new(&source, &destination).await {
-                                tracing::warn!(job_id = %job.id, stem, %error, "could not publish completed partial stem");
-                                continue;
-                            }
-                            let duration_seconds = frame_count as f64 / f64::from(sample_rate);
-                            let stem_metadata = json!({
-                                "name": stem,
-                                "sample_rate": sample_rate,
-                                "channels": channels,
-                                "frame_count": frame_count,
-                                "duration_seconds": duration_seconds,
-                                "audio_format": "wav",
-                                "file_size_bytes": file_size,
-                                "url": format!("/api/v1/jobs/{}/stems/{}/partial", job.id, stem)
-                            });
-                            let _ = self.events.send(JobEvent {
-                                event: "stem.completed".into(),
-                                stage: Some("STEM_SEPARATION".into()),
-                                stem: Some(stem.to_owned()),
-                                stem_metadata: Some(stem_metadata),
-                                chunk: None,
-                                analysis: None,
-                                job_id: job.id,
-                                status: "RUNNING".into(),
-                                progress: worker_progress(1.0),
-                                message: Some(format!("{stem} stem is ready to download")),
-                            });
-                            tracing::info!(job_id = %job.id, stem, file_size, "validated partial stem published for incremental download");
+                            tracing::debug!(
+                                job_id = %job.id,
+                                stem = message.stem.as_deref().unwrap_or("unknown"),
+                                "individual worker stem completed; waiting to publish the complete four-stem set"
+                            );
                         }
                         "cancelled" if message.job_id == Some(job.id) && message.acknowledged == Some(true) =>{
                             self.cancel_acknowledged(job.id).await;
@@ -690,7 +526,7 @@ impl JobManager {
             }
             Err(error) => {
                 let commit_check = sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(SELECT 1 FROM processing_jobs j WHERE j.id=$1 AND j.status='SUCCEEDED' AND (SELECT count(*) FROM project_stems s WHERE s.job_id=j.id)=4 AND EXISTS(SELECT 1 FROM beat_analyses a WHERE a.separation_job_id=j.id AND a.status='SUCCEEDED' AND a.result IS NOT NULL))",
+                    "SELECT EXISTS(SELECT 1 FROM processing_jobs j WHERE j.id=$1 AND j.status='SUCCEEDED' AND (SELECT count(*) FROM project_stems s WHERE s.job_id=j.id)=4)",
                 )
                 .bind(job.id)
                 .fetch_one(&self.db)
@@ -715,7 +551,7 @@ impl JobManager {
                     {
                         self.emit(
                             &completed,
-                            Some("Full-length stems and beat grid completed".into()),
+                            Some("Full-length stems completed".into()),
                         );
                     }
                     return Ok(());
@@ -725,8 +561,6 @@ impl JobManager {
                     .execute(&self.db)
                     .await;
                 remove_new_assets(&newly_persisted).await;
-                let _ = sqlx::query("UPDATE beat_analyses SET status='FAILED',error_message=$2,finished_at=now(),updated_at=now() WHERE separation_job_id=$1 AND input_stem='drums' AND status='RUNNING'")
-                    .bind(job.id).bind(&error).execute(&self.db).await;
                 Err(error)
             }
         }
@@ -824,134 +658,6 @@ impl JobManager {
             return Ok(false);
         }
 
-        let strategy = job
-            .request_metadata
-            .get("analysis_strategy")
-            .and_then(Value::as_str)
-            .unwrap_or("drums_first");
-        let (analysis_id, detected) = if strategy == "mix_first" {
-            sqlx::query_as::<_, (Uuid, Value)>(
-                "SELECT id, result FROM beat_analyses WHERE separation_job_id=$1 AND input_stem='mix' AND status='SUCCEEDED' ORDER BY created_at DESC LIMIT 1",
-            )
-            .bind(job_id)
-            .fetch_optional(&self.db)
-            .await
-            .map_err(|error| format!("read existing mix-first madmom-infer result: {error}"))?
-            .ok_or("mix-first madmom-infer result is missing")?
-        } else {
-            let analysis_id = sqlx::query_scalar::<_, Uuid>(
-                "INSERT INTO beat_analyses (separation_job_id,status,input_stem,sample_rate,channels,frame_count,model_version) VALUES ($1,'RUNNING','drums',$2,$3,$4,$5) RETURNING id",
-            )
-            .bind(job_id)
-            .bind(sample_rate_i32)
-            .bind(channels_i16)
-            .bind(frame_count_i64)
-            .bind("madmom-infer/0.2.0")
-            .fetch_one(&self.db)
-            .await
-            .map_err(|error| format!("create drums madmom-infer state: {error}"))?;
-
-            self.stage_progress(
-                job_id,
-                "BEAT_ANALYSIS",
-                98.1,
-                "Analyzing the separated drums stem with madmom-infer".into(),
-            )
-            .await;
-            let analysis_started = Instant::now();
-            tracing::info!(job_id = %job_id, stage = "BEAT_ANALYSIS", "madmom-infer analysis started");
-            let python = self.config.madmom_python.clone();
-            let worker_script = self.config.madmom_worker_script.clone();
-            let drum_path = attempt_dir.join("drums.wav");
-            let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
-            let analysis_work = tokio::task::spawn_blocking(move || {
-                crate::routes::beat_analysis::analyze_wav(
-                    &drum_path,
-                    sample_rate,
-                    channels,
-                    frame_count,
-                    "drums",
-                    &python,
-                    &worker_script,
-                    Some(progress_tx),
-                )
-            });
-            tokio::pin!(analysis_work);
-            let mut heartbeat = time::interval(Duration::from_secs(10));
-            let mut progress_open = true;
-            let mut current_message = "Starting madmom-infer analysis".to_owned();
-            let analyzed = loop {
-                tokio::select! {
-                    result = &mut analysis_work => {
-                        break result
-                            .map_err(|error| format!("madmom-infer task failed: {error}"))?
-                            .map_err(|error| format!("madmom-infer analysis failed: {error}"))?;
-                    }
-                    stage = progress_rx.recv(), if progress_open => {
-                        match stage {
-                            Some(stage) => {
-                                current_message = madmom_stage_message(&stage).to_owned();
-                                self.stage_progress(job_id, "BEAT_ANALYSIS", 98.1, current_message.clone()).await;
-                            }
-                            None => progress_open = false,
-                        }
-                    }
-                    _ = heartbeat.tick() => {
-                        let elapsed = analysis_started.elapsed();
-                        let cancel_requested = self.is_cancel_requested(job_id).await;
-                        let message = if cancel_requested {
-                            format!("{} ({}s elapsed; cancellation will be applied when inference returns)", current_message, elapsed.as_secs())
-                        } else {
-                            format!("{} ({:.1}s elapsed)", current_message, elapsed.as_secs_f64())
-                        };
-                        self.stage_progress(job_id, "BEAT_ANALYSIS", 98.1, message).await;
-                        tracing::info!(job_id = %job_id, stage = "BEAT_ANALYSIS", elapsed_ms = elapsed.as_millis(), cancel_requested, "madmom-infer analysis in progress");
-                    }
-                }
-            };
-            let (analysis, elapsed_ms) = analyzed;
-            tracing::info!(job_id = %job_id, stage = "BEAT_ANALYSIS", elapsed_ms, wall_ms = analysis_started.elapsed().as_millis(), stages = %analysis["analysis_metadata"]["worker"], "madmom-infer analysis completed");
-            if self.cancel_finalization_if_requested(job_id).await {
-                return Ok(false);
-            }
-            self.stage_progress(
-                job_id,
-                "BEAT_ANALYSIS",
-                99.1,
-                "madmom-infer analysis completed".into(),
-            )
-            .await;
-            (analysis_id, analysis)
-        };
-
-        if self.cancel_finalization_if_requested(job_id).await {
-            return Ok(false);
-        }
-        let beats_per_bar = job
-            .request_metadata
-            .pointer("/quantization/beats_per_bar")
-            .and_then(Value::as_u64)
-            .and_then(|value| u8::try_from(value).ok())
-            .filter(|value| (2..=12).contains(value))
-            .unwrap_or(4);
-        let beat_grid = build_beat_grid(
-            job_id,
-            project_id,
-            sample_rate,
-            channels,
-            frame_count,
-            beats_per_bar,
-            &detected,
-        )?;
-        self.stage_progress(
-            job_id,
-            "ANALYSIS_PERSISTENCE",
-            99.5,
-            "Persisting versioned beat-grid JSON".into(),
-        )
-        .await;
-        tracing::info!(job_id = %job_id, stage = "ANALYSIS_PERSISTENCE", beat_count = beat_grid["analysis"]["beats"].as_array().map_or(0, Vec::len), downbeat_count = beat_grid["analysis"]["downbeats"].as_array().map_or(0, Vec::len), "beat grid persistence started");
-
         let stem_records: Vec<(String, String, i32, i16, i64, i64)> = STEMS
             .iter()
             .map(|stem| {
@@ -972,34 +678,15 @@ impl JobManager {
 
         self.stage_progress(
             job_id,
-            "SEGMENT_GENERATION",
-            99.55,
-            "Preparing aligned audio segments".into(),
+            "STEM_METADATA_PERSISTENCE",
+            99.5,
+            "Persisting full-stem references and source metadata".into(),
         )
         .await;
-        let Some(segment_count) = self
-            .generate_project_segments(
-                job_id,
-                project_id,
-                sample_rate,
-                channels,
-                frame_count,
-                &beat_grid,
-                &project_root,
-                &stem_records,
-                newly_persisted,
-            )
-            .await?
-        else {
-            return Ok(false);
-        };
         let result_metadata = json!({
             "schemaVersion": 1,
             "projectId": project_id,
-            "analysisUrl": format!("/api/v1/jobs/{job_id}/analysis"),
-            "stems": persisted_stems,
-            "segmentsManifestUrl": format!("/api/v1/projects/{project_id}/segments"),
-            "segmentCount": segment_count
+            "stems": persisted_stems
         });
 
         let database_persist_started = Instant::now();
@@ -1032,9 +719,6 @@ impl JobManager {
         .execute(&mut *tx)
         .await
         .map_err(|error| format!("persist permanent original audio reference: {error}"))?;
-        sqlx::query("UPDATE beat_analyses SET status='SUCCEEDED',result=$2,error_message=NULL,finished_at=now(),updated_at=now() WHERE id=$1")
-            .bind(analysis_id).bind(&beat_grid).execute(&mut *tx).await
-            .map_err(|error| format!("persist beat-grid JSON: {error}"))?;
         let completed_job = sqlx::query_as::<_, ProcessingJob>("UPDATE processing_jobs SET status='SUCCEEDED',cancel_requested=false,progress=100,result_metadata=$2,request_metadata=request_metadata || jsonb_build_object('original_sample_rate',$3::integer,'original_channels',$4::integer,'original_frame_count',$5::bigint),finished_at=now(),expires_at=NULL,updated_at=now() WHERE id=$1 AND status='RUNNING' RETURNING *")
             .bind(job_id).bind(&result_metadata).bind(sample_rate_i32).bind(channels_i16).bind(frame_count_i64).fetch_optional(&mut *tx).await
             .map_err(|error| format!("persist completed separation job: {error}"))?
@@ -1042,7 +726,7 @@ impl JobManager {
         tx.commit()
             .await
             .map_err(|error| format!("commit persistent project outputs: {error}"))?;
-        tracing::info!(job_id = %job_id, database_persist_ms = database_persist_started.elapsed().as_millis(), "beat-grid and project assets persisted");
+        tracing::info!(job_id = %job_id, database_persist_ms = database_persist_started.elapsed().as_millis(), "project stem and audio metadata persisted");
 
         if std::path::Path::new(original_path) != original_destination {
             if let Err(error) = tokio::fs::remove_file(original_path).await {
@@ -1050,148 +734,12 @@ impl JobManager {
             }
         }
 
-        let _ = self.events.send(JobEvent {
-            event: "beat_analysis.completed".into(),
-            stage: Some("ANALYSIS_PERSISTENCE".into()),
-            stem: None,
-            stem_metadata: None,
-            chunk: None,
-            analysis: Some(beat_grid),
-            job_id,
-            status: "SUCCEEDED".into(),
-            progress: 100.0,
-            message: Some("Complete beat grid and four full-length stems persisted".into()),
-        });
         self.emit(
             &completed_job,
-            Some("Full-length stems and beat grid completed".into()),
+            Some("Full-length stems completed".into()),
         );
-        tracing::info!(job_id = %job_id, project_id = %project_id, stage = "COMPLETED", elapsed_ms = started.elapsed().as_millis(), "project stem set and beat grid committed");
+        tracing::info!(job_id = %job_id, project_id = %project_id, stage = "COMPLETED", elapsed_ms = started.elapsed().as_millis(), "project stem set committed");
         Ok(true)
-    }
-
-    async fn generate_project_segments(
-        &self,
-        job_id: Uuid,
-        project_id: Uuid,
-        sample_rate: u32,
-        channels: u16,
-        frames: u64,
-        beat_grid: &Value,
-        project_root: &std::path::Path,
-        stem_records: &[(String, String, i32, i16, i64, i64)],
-        newly_persisted: &mut Vec<std::path::PathBuf>,
-    ) -> Result<Option<usize>, String> {
-        let max_frames = crate::services::segments::max_segment_frames(sample_rate)?;
-        let ranges =
-            crate::services::segments::ranges_from_beat_grid(beat_grid, frames, max_frames);
-        let downbeats = beat_grid
-            .pointer("/analysis/downbeats")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let mut sources = std::collections::HashMap::new();
-        for record in stem_records {
-            let path =
-                crate::services::project_storage::resolve_storage_key(project_root, &record.1)?;
-            sources.insert(record.0.as_str(), path);
-        }
-        for (index, range) in ranges.iter().enumerate() {
-            if self.cancel_finalization_if_requested(job_id).await {
-                return Ok(None);
-            }
-            let segment_started = Instant::now();
-            let id = crate::services::segments::segment_id(job_id, index);
-            let bar_number = downbeats
-                .iter()
-                .position(|event| {
-                    event.get("samplePosition").and_then(Value::as_u64) == Some(range.start_sample)
-                })
-                .map(|value| value as i32 + 1);
-            sqlx::query("INSERT INTO project_segments (project_id,job_id,segment_index,segment_id,bar_number,start_sample,end_sample,sample_rate,channels,frame_count,audio_format,status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'wav','PENDING') ON CONFLICT (project_id,segment_index) DO UPDATE SET status='PENDING',stems='{}'::jsonb,updated_at=now()")
-                .bind(project_id).bind(job_id).bind(index as i32).bind(&id).bind(bar_number).bind(range.start_sample as i64).bind(range.end_sample as i64).bind(sample_rate as i32).bind(channels as i16).bind((range.end_sample-range.start_sample) as i64)
-                .execute(&self.db).await.map_err(|error| format!("create segment manifest entry: {error}"))?;
-            sqlx::query("UPDATE project_segments SET status='PROCESSING',updated_at=now() WHERE project_id=$1 AND segment_index=$2")
-                .bind(project_id).bind(index as i32).execute(&self.db).await.map_err(|error| format!("mark segment processing: {error}"))?;
-            let mut stem_assets = serde_json::Map::new();
-            for stem in ["drums", "bass", "other", "vocals"] {
-                let source = sources
-                    .get(stem)
-                    .ok_or_else(|| format!("missing persisted {stem} source stem"))?;
-                let key = format!("{project_id}/segments/{id}/{stem}.wav");
-                let destination =
-                    crate::services::project_storage::resolve_storage_key(project_root, &key)?;
-                let (byte_length, checksum) = crate::services::segments::write_wav_segment(
-                    source,
-                    &destination,
-                    *range,
-                    sample_rate,
-                    channels,
-                )
-                .await?;
-                newly_persisted.push(destination);
-                stem_assets.insert(
-                    stem.to_owned(),
-                    json!({
-                        "url": format!("/api/v1/projects/{project_id}/segments/{id}/{stem}"),
-                        "storageKey": key,
-                        "sampleRate": sample_rate,
-                        "channels": channels,
-                        "frameCount": range.end_sample-range.start_sample,
-                        "audioFormat": "wav",
-                        "byteLength": byte_length,
-                        "sha256": checksum
-                    }),
-                );
-            }
-            let assets = Value::Object(stem_assets);
-            sqlx::query("UPDATE project_segments SET stems=$3,status='READY',updated_at=now() WHERE project_id=$1 AND segment_index=$2")
-                .bind(project_id).bind(index as i32).bind(&assets).execute(&self.db).await.map_err(|error| format!("publish ready segment manifest: {error}"))?;
-            let progress = 99.55 + 0.35 * ((index + 1) as f64 / ranges.len().max(1) as f64);
-            self.stage_progress(
-                job_id,
-                "SEGMENT_GENERATION",
-                progress,
-                format!(
-                    "Generated aligned segment {} of {}",
-                    index + 1,
-                    ranges.len()
-                ),
-            )
-            .await;
-            let payload = json!({
-                "segmentId": id,
-                "projectId": project_id,
-                "jobId": job_id,
-                "segmentIndex": index,
-                "barNumber": bar_number,
-                "startSample": range.start_sample,
-                "endSample": range.end_sample,
-                "startTime": range.start_sample as f64 / f64::from(sample_rate),
-                "endTime": range.end_sample as f64 / f64::from(sample_rate),
-                "durationSeconds": (range.end_sample-range.start_sample) as f64 / f64::from(sample_rate),
-                "sampleRate": sample_rate,
-                "channels": channels,
-                "frameCount": range.end_sample-range.start_sample,
-                "audioFormat": "wav",
-                "status": "READY",
-                "stems": assets
-            });
-            let _ = self.events.send(JobEvent {
-                event: "segment.ready".into(),
-                stage: Some("SEGMENT_GENERATION".into()),
-                stem: None,
-                stem_metadata: None,
-                chunk: Some(payload),
-                analysis: None,
-                job_id,
-                status: "RUNNING".into(),
-                progress,
-                message: Some(format!("Aligned segment {} is ready", index + 1)),
-            });
-            tracing::info!(%job_id, %project_id, segment_index=index, start_sample=range.start_sample, end_sample=range.end_sample, elapsed_ms=segment_started.elapsed().as_millis(), "synchronized project segment generated");
-        }
-        Ok(Some(ranges.len()))
     }
 
     async fn cancel_finalization_if_requested(&self, id: Uuid) -> bool {
@@ -1205,29 +753,6 @@ impl JobManager {
             Err(error) => tracing::error!(job_id = %id, %error, "could not persist cancellation during finalization"),
         }
         true
-    }
-
-    async fn emit_named(&self, id: Uuid, event_name: &str, message: impl Into<String>) {
-        if let Ok(Some(job)) = sqlx::query_as::<_, ProcessingJob>(
-            "SELECT * FROM processing_jobs WHERE id=$1 AND status='RUNNING'",
-        )
-        .bind(id)
-        .fetch_optional(&self.db)
-        .await
-        {
-            let _ = self.events.send(JobEvent {
-                event: event_name.into(),
-                stage: None,
-                stem: None,
-                stem_metadata: None,
-                chunk: None,
-                analysis: None,
-                job_id: id,
-                status: job.status,
-                progress: job.progress,
-                message: Some(message.into()),
-            });
-        }
     }
 
     async fn cancel_acknowledged(&self, id: Uuid) {
@@ -1314,111 +839,6 @@ fn worker_progress(progress: f64) -> f64 {
     progress.clamp(0.0, 100.0) * 0.97
 }
 
-fn madmom_stage_message(stage: &str) -> &'static str {
-    match stage {
-        "WAV_DECODING" => "madmom-infer: decoding source WAV",
-        "RESAMPLING" => "madmom-infer: converting audio for the model",
-        "RNN_INFERENCE" => "madmom-infer: computing beat/downbeat activations",
-        "DBN_DECODING" => "madmom-infer: decoding beat grid across configured meter hypotheses",
-        "EVENT_SERIALIZATION" => {
-            "madmom-infer: mapping events to source frames and serializing results"
-        }
-        _ => "madmom-infer: processing audio",
-    }
-}
-
-pub(crate) fn build_beat_grid(
-    job_id: Uuid,
-    project_id: Uuid,
-    sample_rate: u32,
-    channels: u16,
-    frames: u64,
-    beats_per_bar: u8,
-    detected: &Value,
-) -> Result<Value, String> {
-    fn map_event(
-        event: &Value,
-        index: usize,
-        is_downbeat: bool,
-        sample_rate: u32,
-        frames: u64,
-    ) -> Result<Value, String> {
-        let time = event
-            .get("time_seconds")
-            .and_then(Value::as_f64)
-            .filter(|time| time.is_finite() && *time >= 0.0)
-            .ok_or_else(|| format!("detector event {index} has an invalid timestamp"))?;
-        let sample = event
-            .get("sample_position")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| format!("detector event {index} has no frame sample position"))?;
-        let expected_sample = (time * f64::from(sample_rate)).round() as u64;
-        if sample != expected_sample || sample > frames {
-            return Err(format!(
-                "detector event {index} is outside the original frame timeline or has inconsistent sample mapping"
-            ));
-        }
-        let mut mapped = serde_json::Map::new();
-        mapped.insert("timeSeconds".into(), json!(time));
-        mapped.insert("samplePosition".into(), json!(sample));
-        if !is_downbeat && let Some(beat_number) = event.get("beat_number_in_bar") {
-            if !beat_number.is_null() {
-                mapped.insert("beatNumberInBar".into(), beat_number.clone());
-            }
-        }
-        Ok(Value::Object(mapped))
-    }
-
-    let beats = detected
-        .get("beats")
-        .and_then(Value::as_array)
-        .ok_or("madmom-infer result has no beat event array")?
-        .iter()
-        .enumerate()
-        .map(|(index, event)| map_event(event, index, false, sample_rate, frames))
-        .collect::<Result<Vec<_>, _>>()?;
-    let downbeats = detected
-        .get("downbeats")
-        .and_then(Value::as_array)
-        .ok_or("madmom-infer result has no downbeat event array")?
-        .iter()
-        .enumerate()
-        .map(|(index, event)| map_event(event, index, true, sample_rate, frames))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut stems = serde_json::Map::new();
-    for stem in ["drums", "bass", "other", "vocals"] {
-        stems.insert(
-            stem.into(),
-            json!(format!("/api/v1/projects/{project_id}/stems/{stem}")),
-        );
-    }
-    Ok(json!({
-        "schemaVersion": 1,
-        "jobId": job_id,
-        "projectId": project_id,
-        "audio": {
-            "sampleRate": sample_rate,
-            "channels": channels,
-            "frames": frames,
-            "durationSeconds": frames as f64 / f64::from(sample_rate),
-            "samplePositionUnit": "frames",
-            "stems": stems
-        },
-        "analysis": {
-            "engine": detected.get("detection_engine").cloned().unwrap_or_else(|| json!("madmom-infer")),
-            "engineVersion": detected.get("engine_version").cloned().unwrap_or(Value::Null),
-            "modelVersion": detected.get("model_version").cloned().unwrap_or(Value::Null),
-            "inputStem": detected.get("input_stem").cloned().unwrap_or_else(|| json!("drums")),
-            "bpm": detected.get("bpm").cloned().unwrap_or(Value::Null),
-            "beatsPerBar": beats_per_bar,
-            "detectedBeatsPerBar": detected.get("detected_beats_per_bar").cloned().unwrap_or(Value::Null),
-            "beats": beats,
-            "downbeats": downbeats,
-            "metadata": detected.get("analysis_metadata").cloned().unwrap_or(Value::Null)
-        }
-    }))
-}
-
 async fn remove_new_assets(paths: &[std::path::PathBuf]) {
     for path in paths {
         if let Err(error) = tokio::fs::remove_file(path).await
@@ -1432,7 +852,7 @@ async fn remove_new_assets(paths: &[std::path::PathBuf]) {
 #[cfg(test)]
 mod dispatch_tests {
     use super::{
-        build_beat_grid, claim_queued, worker_progress, worker_restart_delay,
+        claim_queued, worker_progress, worker_restart_delay,
         worker_source_metadata,
     };
     use sqlx::postgres::PgPoolOptions;
@@ -1473,103 +893,6 @@ mod dispatch_tests {
             }))
             .is_err()
         );
-    }
-
-    #[test]
-    fn beat_grid_serialization_keeps_frame_positions_and_empty_downbeats() {
-        let job_id = Uuid::new_v4();
-        let project_id = Uuid::new_v4();
-        let detected = serde_json::json!({
-            "bpm": 120.0,
-            "detection_engine": "madmom-infer",
-            "engine_version": "0.2.0",
-            "input_stem": "drums",
-            "beats": [{"time_seconds": 0.25, "sample_position": 12000, "beat_number_in_bar": 1}],
-            "downbeats": [],
-            "analysis_metadata": {"source_rate": 48000}
-        });
-        let grid = build_beat_grid(job_id, project_id, 48_000, 2, 96_000, 4, &detected)
-            .expect("serialize complete beat grid");
-        assert_eq!(grid["audio"]["frames"], 96_000);
-        assert_eq!(grid["audio"]["samplePositionUnit"], "frames");
-        assert_eq!(grid["analysis"]["beats"][0]["samplePosition"], 12_000);
-        assert!(grid["analysis"]["beats"][0].get("bar").is_none());
-        assert_eq!(grid["analysis"]["downbeats"], serde_json::json!([]));
-        assert_eq!(
-            grid["audio"]["stems"]["drums"],
-            format!("/api/v1/projects/{project_id}/stems/drums")
-        );
-        let encoded = serde_json::to_string(&grid).unwrap();
-        let decoded: serde_json::Value = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded, grid);
-    }
-
-    #[test]
-    fn beat_grid_rejects_sample_positions_outside_or_inconsistent_with_source_timeline() {
-        let detected = serde_json::json!({
-            "beats": [{"time_seconds": 0.25, "sample_position": 12_001}],
-            "downbeats": []
-        });
-        assert!(
-            build_beat_grid(
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                48_000,
-                2,
-                96_000,
-                4,
-                &detected
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn madmom_event_contract_prevents_missing_frame_sample_position_regression() {
-        let missing_position = serde_json::json!({
-            "beats": [{"time_seconds": 0.25, "beat_number_in_bar": 1}],
-            "downbeats": []
-        });
-        assert_eq!(
-            build_beat_grid(
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                48_000,
-                2,
-                96_000,
-                4,
-                &missing_position,
-            )
-            .unwrap_err(),
-            "detector event 0 has no frame sample position"
-        );
-
-        let serialized_by_worker = serde_json::json!({
-            "beats": [{
-                "time_seconds": 0.25,
-                "sample_position": 12_000,
-                "beat_number_in_bar": 1
-            }],
-            "downbeats": [{
-                "time_seconds": 0.25,
-                "sample_position": 12_000,
-                "beat_number_in_bar": 1
-            }]
-        });
-        let grid = build_beat_grid(
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            48_000,
-            2,
-            96_000,
-            4,
-            &serialized_by_worker,
-        )
-        .expect("worker event contains source frame position");
-        assert_eq!(grid["analysis"]["beats"][0]["timeSeconds"], 0.25);
-        assert_eq!(grid["analysis"]["beats"][0]["samplePosition"], 12_000);
-        assert_eq!(grid["analysis"]["beats"][0]["beatNumberInBar"], 1);
-        assert_eq!(grid["analysis"]["downbeats"][0]["samplePosition"], 12_000);
     }
 
     #[tokio::test]
