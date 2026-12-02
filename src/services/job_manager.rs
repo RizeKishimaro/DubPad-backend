@@ -713,7 +713,7 @@ impl JobManager {
         let detected_input = detected
             .get("input_stem")
             .and_then(Value::as_str)
-            .unwrap_or(if strategy == "mix_first" { "mix" } else { "drums" });
+            .unwrap_or("drums");
         if detected_input != "drums" {
             return Err(format!(
                 "DubPad requires whole-song drum analysis before arrangement publication; got {detected_input}"
