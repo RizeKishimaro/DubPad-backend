@@ -359,11 +359,18 @@ impl JobManager {
                         }
                         "stem.completed" if message.job_id == Some(job.id) => {
                             let stem_name = message.stem.as_deref().unwrap_or("unknown").to_owned();
+                            let mut stem_metadata = message.stem_metadata.unwrap_or(Value::Null);
+                            if let Some(metadata) = stem_metadata.as_object_mut()
+                                && let Some(frame_count) = metadata.get("frame_count").and_then(Value::as_u64)
+                            {
+                                metadata.insert("source_sample_start".into(), json!(0_u64));
+                                metadata.insert("source_sample_end".into(), json!(frame_count));
+                            }
                             let _ = self.events.send(JobEvent {
                                 event: "stem.completed".into(),
                                 stage: Some("STEM_SEPARATION".into()),
                                 stem: message.stem,
-                                stem_metadata: message.stem_metadata,
+                                stem_metadata: Some(stem_metadata),
                                 chunk: None,
                                 analysis: None,
                                 job_id: job.id,
