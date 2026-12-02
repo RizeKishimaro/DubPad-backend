@@ -781,6 +781,26 @@ impl JobManager {
             .and_then(|value| u8::try_from(value).ok())
             .filter(|value| (2..=12).contains(value))
             .unwrap_or(4);
+        let detected_input = detected
+            .get("input_stem")
+            .and_then(Value::as_str)
+            .unwrap_or(if strategy == "mix_first" { "mix" } else { "drums" });
+        if detected_input != "drums" {
+            return Err(format!(
+                "DubPad requires whole-song drum analysis before arrangement publication; got {detected_input}"
+            ));
+        }
+        let downbeats = detected
+            .get("downbeats")
+            .and_then(Value::as_array)
+            .filter(|events| !events.is_empty())
+            .ok_or("whole-song drum analysis returned no downbeats; arrangement publication refused")?;
+        if downbeats.iter().any(|event| {
+            event.get("sample_position").and_then(Value::as_u64).is_none()
+                || event.get("time_seconds").and_then(Value::as_f64).is_none()
+        }) {
+            return Err("whole-song drum analysis returned invalid frame timestamps".into());
+        }
         let beat_grid = build_beat_grid(
             job_id,
             project_id,
