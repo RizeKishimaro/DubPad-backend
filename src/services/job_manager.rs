@@ -386,6 +386,11 @@ impl JobManager {
                         "completed" if message.job_id == Some(job.id) => {
                             tracing::info!(job_id = %job.id, "HTDemucs completed message received; entering finalization");
                             let result = message.result.unwrap_or(Value::Null);
+                            tracing::info!(
+                                job_id = %job.id,
+                                timing_result = %result,
+                                "Demucs source/model/stem timing diagnostics"
+                            );
                             let finalization_started = Instant::now();
                             if let Err(error) = self.finalize_stems(&job, result, &stage, &stored_path, &original_filename).await {
                                 tracing::error!(job_id = %job.id, elapsed_ms = finalization_started.elapsed().as_millis(), error = %error, "post-HTDemucs finalization failed");

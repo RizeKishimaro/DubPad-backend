@@ -213,6 +213,16 @@ pub async fn upload_audio(
             return Err(AppError::BadRequest(message.into()));
         }
     };
+    tracing::info!(
+        project_id = %project_id,
+        file_name = %filename,
+        file_size_bytes = file_size,
+        client_sample_rate = validated.sample_rate,
+        client_channels = validated.channels,
+        client_frame_count = validated.frame_count,
+        client_duration_seconds = validated.duration_seconds(),
+        "accepted uploaded audio metadata supplied by browser"
+    );
     let file_size_bytes = match i64::try_from(file_size) {
         Ok(size) => size,
         Err(_) => {
@@ -235,7 +245,19 @@ pub async fn upload_audio(
         .bind(validated.sample_rate as i32).bind(validated.channels as i16).bind(validated.frame_count as i64)
         .bind(validated.duration_seconds()).bind(expires_at).fetch_one(&state.db).await;
     match result {
-        Ok(asset) => Ok(Json(asset)),
+        Ok(asset) => {
+            tracing::info!(
+                project_id = %project_id,
+                asset_id = %asset.id,
+                sample_rate = asset.sample_rate,
+                channels = asset.channels,
+                frame_count = asset.frame_count,
+                duration_seconds = asset.duration_seconds,
+                file_size_bytes = asset.file_size_bytes,
+                "stored audio asset timing metadata"
+            );
+            Ok(Json(asset))
+        },
         Err(error) => {
             let _ = fs::remove_file(&destination_path).await;
             Err(AppError::Database(error))
