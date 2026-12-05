@@ -114,9 +114,24 @@ mod tests {
     fn openapi_has_dubpad_branding_and_stem_routes_without_job_analysis_routes() {
         let document = ApiDoc::openapi();
         assert_eq!(document.info.title, "DubPad API");
-        assert!(!document.paths.paths.contains_key("/api/v1/jobs/{job_id}/beat-analysis"));
-        assert!(!document.paths.paths.contains_key("/api/v1/jobs/{job_id}/analysis"));
-        assert!(!document.paths.paths.contains_key("/api/v1/jobs/{job_id}/beat-analyses"));
+        assert!(
+            !document
+                .paths
+                .paths
+                .contains_key("/api/v1/jobs/{job_id}/beat-analysis")
+        );
+        assert!(
+            !document
+                .paths
+                .paths
+                .contains_key("/api/v1/jobs/{job_id}/analysis")
+        );
+        assert!(
+            !document
+                .paths
+                .paths
+                .contains_key("/api/v1/jobs/{job_id}/beat-analyses")
+        );
         assert!(
             document
                 .paths
