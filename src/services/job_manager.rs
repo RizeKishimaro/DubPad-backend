@@ -409,7 +409,7 @@ impl JobManager {
                             tracing::info!(job_id = %job.id, "HTDemucs completed message received; entering finalization");
                             let result = message.result.unwrap_or(Value::Null);
                             let finalization_started = Instant::now();
-                            if let Err(error) = self.finalize_stems(&job, result, &stage, &stored_path, &original_filename).await {
+                            if let Err(error) = self.finalize_stems(&job, result, &stage, &stored_path, &original_filename, (sample_rate, channels, frame_count)).await {
                                 tracing::error!(job_id = %job.id, elapsed_ms = finalization_started.elapsed().as_millis(), error = %error, "post-HTDemucs finalization failed");
                                 self.fail(job.id, error).await;
                             } else {
@@ -502,6 +502,7 @@ impl JobManager {
         attempt_dir: &std::path::Path,
         original_path: &str,
         original_filename: &str,
+        expected_source: (i32, i16, i64),
     ) -> Result<(), String> {
         let mut newly_persisted = Vec::new();
         match self
@@ -511,6 +512,7 @@ impl JobManager {
                 attempt_dir,
                 original_path,
                 original_filename,
+                expected_source,
                 &mut newly_persisted,
             )
             .await
@@ -549,10 +551,7 @@ impl JobManager {
                     .fetch_optional(&self.db)
                     .await
                     {
-                        self.emit(
-                            &completed,
-                            Some("Full-length stems completed".into()),
-                        );
+                        self.emit(&completed, Some("Full-length stems completed".into()));
                     }
                     return Ok(());
                 }
@@ -573,6 +572,7 @@ impl JobManager {
         attempt_dir: &std::path::Path,
         original_path: &str,
         original_filename: &str,
+        expected_source: (i32, i16, i64),
         newly_persisted: &mut Vec<std::path::PathBuf>,
     ) -> Result<bool, String> {
         const STEMS: [&str; 4] = ["drums", "bass", "other", "vocals"];
@@ -581,7 +581,7 @@ impl JobManager {
         let job_id = job.id;
 
         let (sample_rate_i32, channels_i16, frame_count_i64) =
-            worker_source_metadata(&worker_result)?;
+            validate_worker_source_metadata(&worker_result, expected_source)?;
 
         let sample_rate = sample_rate_i32 as u32;
         let channels = channels_i16 as u16;
@@ -734,10 +734,7 @@ impl JobManager {
             }
         }
 
-        self.emit(
-            &completed_job,
-            Some("Full-length stems completed".into()),
-        );
+        self.emit(&completed_job, Some("Full-length stems completed".into()));
         tracing::info!(job_id = %job_id, project_id = %project_id, stage = "COMPLETED", elapsed_ms = started.elapsed().as_millis(), "project stem set committed");
         Ok(true)
     }
@@ -832,6 +829,20 @@ fn worker_source_metadata(worker_result: &Value) -> Result<(i32, i16, i64), Stri
     Ok((sample_rate, channels, frames))
 }
 
+fn validate_worker_source_metadata(
+    worker_result: &Value,
+    expected: (i32, i16, i64),
+) -> Result<(i32, i16, i64), String> {
+    let actual = worker_source_metadata(worker_result)?;
+    if actual != expected {
+        return Err(format!(
+            "worker source timeline metadata does not match uploaded audio asset: expected sample_rate/channels/frame_count {:?}, received {:?}",
+            expected, actual
+        ));
+    }
+    Ok(actual)
+}
+
 fn worker_progress(progress: f64) -> f64 {
     if !progress.is_finite() {
         return 0.0;
@@ -852,7 +863,7 @@ async fn remove_new_assets(paths: &[std::path::PathBuf]) {
 #[cfg(test)]
 mod dispatch_tests {
     use super::{
-        claim_queued, worker_progress, worker_restart_delay,
+        claim_queued, validate_worker_source_metadata, worker_progress, worker_restart_delay,
         worker_source_metadata,
     };
     use sqlx::postgres::PgPoolOptions;
@@ -892,6 +903,14 @@ mod dispatch_tests {
                 "original": {"sample_rate": 7_999, "channels": 2, "frame_count": 441_000}
             }))
             .is_err()
+        );
+        assert_eq!(
+            validate_worker_source_metadata(&result, (44_100, 2, 441_000)).unwrap(),
+            (44_100, 2, 441_000)
+        );
+        assert!(
+            validate_worker_source_metadata(&result, (48_000, 2, 441_000)).is_err(),
+            "worker sample rate must match the uploaded asset timeline"
         );
     }
 
