@@ -551,10 +551,7 @@ impl JobManager {
                     .fetch_optional(&self.db)
                     .await
                     {
-                        self.emit(
-                            &completed,
-                            Some("Full-length stems completed".into()),
-                        );
+                        self.emit(&completed, Some("Full-length stems completed".into()));
                     }
                     return Ok(());
                 }
@@ -737,10 +734,7 @@ impl JobManager {
             }
         }
 
-        self.emit(
-            &completed_job,
-            Some("Full-length stems completed".into()),
-        );
+        self.emit(&completed_job, Some("Full-length stems completed".into()));
         tracing::info!(job_id = %job_id, project_id = %project_id, stage = "COMPLETED", elapsed_ms = started.elapsed().as_millis(), "project stem set committed");
         Ok(true)
     }
@@ -869,7 +863,7 @@ async fn remove_new_assets(paths: &[std::path::PathBuf]) {
 #[cfg(test)]
 mod dispatch_tests {
     use super::{
-        claim_queued, worker_progress, worker_restart_delay,
+        claim_queued, validate_worker_source_metadata, worker_progress, worker_restart_delay,
         worker_source_metadata,
     };
     use sqlx::postgres::PgPoolOptions;
